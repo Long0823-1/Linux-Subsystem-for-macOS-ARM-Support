@@ -4,69 +4,121 @@
 # Recovery is only the assembly environment. Default is a dry run that
 # checks the kit and prints the plan -- it writes nothing.
 #
-#   sh recovery-install.sh --kit /Volumes/GGKIT [--target /Volumes/<target>]
-#   sh recovery-install.sh --kit /Volumes/GGKIT --target /Volumes/<target> \
+#   sh recovery-install.sh --kit /Volumes/GGKIT
+#   sh recovery-install.sh --kit /Volumes/GGKIT --target-disk disk2 \
+#       --work /Volumes/GGWORK/gg-local \
 #       --execute --i-understand-this-erases-the-target
 #
-# Assembly order (docs/self-installer.md):
+# Wiring (docs/self-installer.md; hao-patcher is the authority for the
+# assembly itself -- this script only connects the kit to hao's entry):
 #   1. verify kit.json completeness + every staged file's sha256
-#   2. unpack kit Python (x86_64) -- Recovery has no usable Python 3.12+
-#   3. patches.py plan generic (+gpu-reims-vgpu) must succeed
-#   4. materialize Golden Gate System/Data on the target volume
-#      (hao pipeline; firmlinks + boot snapshot are created here, in Recovery)
-#   5. install prelinked Boot/System KC (Recovery kmutil is kernel-only,
-#      so the kit's prelinked KC is installed, sha256-checked)
-#   6. kc-binder bind against that Boot KC -> kernel repairs + commpage
-#      table stamp into IntelCommpage.kext
-#   7. OpenCore ESP: generic base + hao-opencore repairs + reims-vgpu
-#      kext set (packs/gpu-reims-vgpu apply, set.toml sha256-checked)
-# Steps 4-7 need the hao pipeline assembly entry point; until that is
-# wired for a Recovery-only run this script stops after step 3 in
-# --execute mode too, saying so. It never guesses a target volume.
+#      (split files from a FAT32 kit volume are rejoined into --work first)
+#   2. unpack kit Python (x86_64) into --work -- Recovery has no 3.12+
+#   3. patches.py plan generic-reims --packs base,generic,gpu-reims-vgpu must succeed
+#   4. verify self-built/prelinked KC against prelinked.json, and that the
+#      hao relocatable kit carries the same prelinked set in its
+#      darwin27-kernel hook folder (kc-hook installs it; Recovery kmutil
+#      is kernel-only and cannot link the target's kexts)
+#   5. hao assembly entry: kit/hao-kit/assembly-source/golden-assemble.sh
+#      KIT LOCAL --disk diskN --confirm-disk diskN --no-cryptex-cache
+#      (the same command hao install runs; golden-image.py then does, in
+#      order: layout/GPT+APFS, Golden Gate System copy, Data/Preboot/
+#      Recovery/VM volumes, firmlinks, Tahoe Preboot+Recovery, OpenCore
+#      ESP, hardware overlay, set recipes incl. darwin27-kernel KC link
+#      or prelinked install, cryptex cache build, snapshot/bless, post
+#      recipes incl. hao-opencore kc-binder bind+stamp and the
+#      reims-vgpu kext set, final ESP export)
+# The target disk is never guessed: --target-disk diskN is required for
+# --execute, must differ from the kit/work disks, and golden-image.py's
+# DiskTarget re-checks it before erasing. If kit/hao-kit (the relocatable
+# kit golden-run --stage-kit produces) is absent, --execute stops with
+# rc=3 before any write, listing what is missing: the raw inputs and
+# self-built rows in this kit are what that staging consumes, they are
+# not themselves an assembly input.
 set -eu
 
 KIT=""
-TARGET=""
+TARGET_DISK=""
+WORK=""
 EXECUTE=0
 CONFIRM=0
+RESUME=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --kit) KIT="$2"; shift 2 ;;
-        --target) TARGET="$2"; shift 2 ;;
+        --target-disk) TARGET_DISK="$2"; shift 2 ;;
+        --work) WORK="$2"; shift 2 ;;
+        --resume) RESUME="$2"; shift 2 ;;
         --execute) EXECUTE=1; shift ;;
         --i-understand-this-erases-the-target) CONFIRM=1; shift ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
-[ -n "$KIT" ] || { echo "usage: $0 --kit /Volumes/<kit> [--target /Volumes/<target>]" >&2; exit 2; }
+[ -n "$KIT" ] || { echo "usage: $0 --kit /Volumes/<kit> [--target-disk diskN --work DIR --execute --i-understand-this-erases-the-target]" >&2; exit 2; }
 [ -f "$KIT/kit.json" ] || { echo "no kit.json in $KIT -- not a kit volume" >&2; exit 1; }
 
 echo "== environment =="
 uname -a || true
 sw_vers 2>/dev/null || echo "(not macOS: dry-run checks only)"
-echo "kit: $KIT  target: ${TARGET:-<not given>}  execute: $EXECUTE"
+echo "kit: $KIT  target-disk: ${TARGET_DISK:-<not given>}  work: ${WORK:-<not given>}  execute: $EXECUTE"
 
 # Step 1: kit completeness + hashes. python3 in Recovery is 3.9; keep this
 # check 3.9-compatible. The kit Python (3.12) is for the pipeline itself.
-python3 - "$KIT" <<'PY'
+# Files split for a FAT32 kit volume (split-manifest.json, written by
+# pack-installer-image.py --split-oversize) are verified by part hash and,
+# when --work is given, rejoined there; the joined file is hash-checked
+# against kit.json like any other staged file.
+python3 - "$KIT" "$WORK" <<'PY'
 import hashlib, json, os, sys
-kit = sys.argv[1]
+kit, work = sys.argv[1], sys.argv[2]
 data = json.load(open(os.path.join(kit, "kit.json")))
 print("kit golden=%s donor=%s profile=%s complete=%s files=%d" % (
     data.get("golden_build"), data.get("donor_build"),
     data.get("profile"), data.get("complete"), len(data.get("files", []))))
 for m in data.get("missing", []):
     print("  MISSING", m)
+split = {}
+sp = os.path.join(kit, "split-manifest.json")
+if os.path.isfile(sp):
+    split = json.load(open(sp)).get("files", {})
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
 bad = 0
 for f in data.get("files", []):
     p = os.path.join(kit, f["path"])
+    if f["path"] in split:
+        parts = split[f["path"]]["parts"]
+        for part in parts:
+            pp = os.path.join(kit, part["path"])
+            if not os.path.isfile(pp) or sha256(pp) != part["sha256"]:
+                print("  SPLIT PART BAD", part["path"]); bad += 1
+        if bad:
+            continue
+        if work:
+            dst = os.path.join(work, "joined", f["path"])
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "wb") as out:
+                for part in parts:
+                    with open(os.path.join(kit, part["path"]), "rb") as fh:
+                        while True:
+                            block = fh.read(1 << 20)
+                            if not block:
+                                break
+                            out.write(block)
+            if sha256(dst) != f["sha256"]:
+                print("  JOINED HASH MISMATCH", f["path"]); bad += 1
+            else:
+                print("  joined", f["path"])
+        else:
+            print("  split (parts OK, no --work to join)", f["path"])
+        continue
     if not os.path.isfile(p):
         print("  ABSENT", f["path"]); bad += 1; continue
-    h = hashlib.sha256()
-    with open(p, "rb") as fh:
-        for block in iter(lambda: fh.read(1 << 20), b""):
-            h.update(block)
-    if h.hexdigest() != f["sha256"]:
+    if sha256(p) != f["sha256"]:
         print("  HASH MISMATCH", f["path"]); bad += 1
 print("kit check:", "OK" if bad == 0 and data.get("complete") else "NOT READY (%d bad)" % bad)
 sys.exit(0 if bad == 0 and data.get("complete") else 1)
@@ -75,25 +127,141 @@ PY
 echo "== plan =="
 cat <<'EOF'
 1. kit verified (above)
-2. unpack inputs/cpython-3.12.14+20260924-x86_64-apple-darwin-install_only.tar.gz
-3. hao-patcher/pipeline/patches.py plan generic (+gpu-reims-vgpu pack)
-4. materialize Golden Gate System/Data on target (firmlinks, boot snapshot)
-5. install self-built/prelinked Boot+System KC (sha256 vs prelinked.json)
-6. kc-binder bind --boot-kc <BootKC> ; stamp IntelCommpage.kext
-7. OpenCore ESP: generic + kernel repairs + reims-vgpu kext set
+2. unpack inputs/cpython-3.12.14+20260924-x86_64-apple-darwin-install_only.tar.gz -> <work>/py
+3. hao-patcher/pipeline/patches.py plan "$KIT/hao-patcher/pipeline/sets/generic-reims.txt" "$KIT/hao-patcher/pipeline/targets/generic.json" 26B131/25G342 --packs base,generic,gpu-reims-vgpu
+4. verify self-built/prelinked KC vs prelinked.json; hao-kit hook prelinked/ must match
+5. hao-kit/assembly-source/golden-assemble.sh hao-kit <work>/local \
+     --disk <diskN> --confirm-disk <diskN> --no-cryptex-cache
+   (layout -> System/Data materialize -> firmlinks -> ESP -> recipes:
+    prelinked KC install, cryptex, snapshot, hao-opencore kc-binder
+    bind/stamp, reims-vgpu kext set, final ESP)
 EOF
 
 if [ "$EXECUTE" -eq 0 ]; then
     echo "dry run: nothing written. Re-run with --execute on the target VM."
     exit 0
 fi
-[ -n "$TARGET" ] || { echo "--execute needs --target /Volumes/<target>" >&2; exit 2; }
+
+# --- execute: explicit target, environment gates (mirror hao builder.py
+# environment_refusal: root, CSR_ALLOW_UNRESTRICTED_FS, AMFI relaxed) ---
+[ -n "$TARGET_DISK" ] || { echo "--execute needs --target-disk diskN (whole disk, never guessed)" >&2; exit 2; }
 [ "$CONFIRM" -eq 1 ] || { echo "--execute needs --i-understand-this-erases-the-target" >&2; exit 2; }
-[ -d "$TARGET" ] || { echo "target $TARGET is not a mounted volume" >&2; exit 1; }
-case "$TARGET" in
-    /|/System|/Volumes/Macintosh\ HD|"$KIT")
-        echo "refusing target $TARGET" >&2; exit 1 ;;
+[ -n "$WORK" ] || { echo "--execute needs --work DIR (writable, on a disk that is not erased; HFS+/APFS, not FAT/exFAT)" >&2; exit 2; }
+case "$TARGET_DISK" in
+    disk[0-9]|disk[0-9][0-9]) ;;
+    *) echo "refusing target-disk '$TARGET_DISK': want a whole disk like disk2" >&2; exit 2 ;;
 esac
-echo "execute: steps 4-7 (hao pipeline Recovery assembly) are not wired yet;" >&2
-echo "stopping before any write. See docs/self-installer.md blockers." >&2
-exit 3
+if [ "${GG_RECOVERY_INSTALL_TEST:-}" != "1" ]; then
+    [ "$(uname -s)" = "Darwin" ] || { echo "execute only runs in the target VM's macOS Recovery" >&2; exit 1; }
+    [ "$(id -u)" -eq 0 ] || { echo "execute needs root (Recovery Terminal: sudo -i; no password is guessed here)" >&2; exit 1; }
+    csrutil status 2>/dev/null | grep -qi "disabled" || {
+        echo "SIP filesystem protection must be off (hao assembly formats APFS and makes firmlinks);" >&2
+        echo "boot through the installer OpenCore ESP, whose config relaxes it" >&2; exit 1; }
+    case " $(nvram boot-args 2>/dev/null | cut -f2) " in
+        *" amfi_get_out_of_my_way=1 "*|*" amfi=0x80 "*) ;;
+        *) echo "AMFI is not relaxed (need amfi_get_out_of_my_way=1 boot-arg from the installer ESP)" >&2; exit 1 ;;
+    esac
+    diskutil info "/dev/$TARGET_DISK" >/dev/null || { echo "/dev/$TARGET_DISK is not a disk" >&2; exit 1; }
+    # kit and work must not live on the disk being erased
+    for d in "$KIT" "$WORK"; do
+        src=$(df "$d" 2>/dev/null | awk 'NR==2{print $1}')
+        case "$src" in
+            "/dev/$TARGET_DISK"|"/dev/${TARGET_DISK}s"*)
+                echo "refusing: $d is on target $TARGET_DISK ($src)" >&2; exit 1 ;;
+        esac
+    done
+fi
+mkdir -p "$WORK"
+
+# Step 2: kit Python.
+PYTAR=""
+for c in "$KIT"/inputs/cpython-*-x86_64-apple-darwin-install_only.tar.gz \
+         "$WORK"/joined/inputs/cpython-*-x86_64-apple-darwin-install_only.tar.gz; do
+    [ -f "$c" ] && PYTAR="$c" && break
+done
+[ -n "$PYTAR" ] || { echo "kit has no x86_64 CPython tarball under inputs/" >&2; exit 3; }
+if [ ! -x "$WORK/py/bin/python3.12" ]; then
+    mkdir -p "$WORK/py"
+    tar -xzf "$PYTAR" -C "$WORK/py" --strip-components=1
+fi
+"$WORK/py/bin/python3.12" --version
+
+# Step 3: patch plan must succeed for the generic + reims-vgpu selection.
+# (In the hao checkout layout patches.py resolves sets/targets/packs
+# relative to itself; the kit stages that subset under hao-patcher/.)
+if [ -f "$KIT/hao-patcher/pipeline/patches.py" ]; then
+    "$WORK/py/bin/python3.12" -I -B "$KIT/hao-patcher/pipeline/patches.py" \
+        plan "$KIT/hao-patcher/pipeline/sets/generic-reims.txt" "$KIT/hao-patcher/pipeline/targets/generic.json" 26B131/25G342 --packs base,generic,gpu-reims-vgpu \
+        > "$WORK/patch-plan.txt" || {
+        echo "patches.py plan failed; see $WORK/patch-plan.txt" >&2; exit 1; }
+    echo "patch plan: $(wc -l < "$WORK/patch-plan.txt") recipes -> $WORK/patch-plan.txt"
+else
+    echo "kit has no hao-patcher subset; cannot check the patch plan" >&2; exit 3
+fi
+
+# Step 4: prelinked KC verification (self-built copy vs its manifest).
+python3 - "$KIT" <<'PY'
+import hashlib, json, os, sys
+kit = sys.argv[1]
+base = os.path.join(kit, "self-built", "prelinked")
+manifest = os.path.join(base, "prelinked.json")
+if not os.path.isfile(manifest):
+    print("no self-built/prelinked/prelinked.json: the install would have to")
+    print("link the KC in Recovery, whose kmutil is kernel-only -- not wired")
+    sys.exit(3)
+data = json.load(open(manifest))
+for name, want in sorted(data.get("files", {}).items()):
+    p = os.path.join(base, name)
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    if h.hexdigest() != want:
+        print("prelinked KC hash mismatch:", name); sys.exit(1)
+    print("prelinked OK", name)
+PY
+
+# Step 5: hao relocatable kit -> golden-assemble.sh (hao install's entry).
+HAOKIT="$KIT/hao-kit"
+missing=""
+[ -f "$HAOKIT/kit.json" ] || missing="$missing hao-kit/kit.json"
+[ -f "$HAOKIT/assembly-source/golden-assemble.sh" ] || missing="$missing hao-kit/assembly-source/golden-assemble.sh"
+[ -x "$HAOKIT/py-x86_64/bin/python3.12" ] || missing="$missing hao-kit/py-x86_64/bin/python3.12"
+[ -d "$HAOKIT/hooks" ] || missing="$missing hao-kit/hooks/"
+[ -d "$HAOKIT/post" ] || missing="$missing hao-kit/post/"
+if [ -n "$missing" ]; then
+    echo "execute: hao relocatable kit is not staged in this kit; missing:$missing" >&2
+    echo "Stage it with golden-run --stage-kit (consumes this kit's inputs and" >&2
+    echo "self-built rows) and rebuild the kit with build-installer-kit.py --hao-kit." >&2
+    echo "Stopping before any write to /dev/$TARGET_DISK." >&2
+    exit 3
+fi
+# The prelinked set kc-hook installs must be the verified one.
+hook_prelinked=""
+for d in "$HAOKIT"/hooks/*/prelinked; do
+    [ -f "$d/prelinked.json" ] && hook_prelinked="$d" && break
+done
+if [ -z "$hook_prelinked" ]; then
+    echo "hao-kit hooks carry no prelinked/ KC set; Recovery cannot link it" >&2
+    echo "(kmutil kernel-only). Re-stage with prelinked KC, or --no-prelinked-kc" >&2
+    echo "staging on a builder that links as root. Stopping before any write." >&2
+    exit 3
+fi
+python3 - "$KIT/self-built/prelinked/prelinked.json" "$hook_prelinked/prelinked.json" <<'PY'
+import json, sys
+a = json.load(open(sys.argv[1])); b = json.load(open(sys.argv[2]))
+if a.get("files") != b.get("files") or a.get("kernel_sha256") != b.get("kernel_sha256"):
+    print("hao-kit prelinked set differs from the verified self-built set")
+    sys.exit(1)
+print("hao-kit prelinked set matches self-built set")
+PY
+
+LOCAL="$WORK/local"
+mkdir -p "$LOCAL"
+echo "== assemble: golden-assemble.sh $HAOKIT $LOCAL --disk $TARGET_DISK =="
+set -- sh "$HAOKIT/assembly-source/golden-assemble.sh" "$HAOKIT" "$LOCAL" \
+    --disk "$TARGET_DISK" --confirm-disk "$TARGET_DISK" --no-cryptex-cache
+[ -z "$RESUME" ] || set -- "$@" --resume "$RESUME"
+"$@"
+echo "assembly finished. Set the startup disk to the new System volume and reboot"
+echo "through the target disk's OpenCore ESP (golden-image.py exported it)."

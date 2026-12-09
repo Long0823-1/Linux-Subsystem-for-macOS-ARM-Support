@@ -12,9 +12,11 @@ sudo パスワードは推測しない（必要な場面はユーザ入力）。
   （Recovery は組立環境として借りるだけ）。
 - 入力の大半は認証なしで入手できる（下表）。残りは自前生成物で、
   生成場所は既存 x86_64 Tahoe guest（コピー／別領域）と純 Python 処理。
-- 本リポジトリ側で実装したのは、入力取得・検証、kit 組立（不足検出付き）、
-  Recovery 側の入口（dry-run 既定）、GPU は reims-vgpu pack の注入。
-  Recovery 内の実組立（materialize 本体）は hao pipeline 側の配線が残る。
+- 本リポジトリ側で実装したのは、入力取得・検証、kit 組立（不足検出付き、
+  gpu-reims-vgpu pack の hao subset への overlay 込み）、Recovery 側の
+  --execute 配線、インストーラ像詰め込み。実組立本体は hao の入口
+  （golden-assemble.sh）に接続済みで、残るのは入力（自前生成物と
+  golden-run --stage-kit の relocatable kit）だけである。
 
 ## 構成
 
@@ -92,9 +94,82 @@ sh /Volumes/<kit>/scripts/recovery-install.sh --kit /Volumes/<kit>   # dry-run
 ```
 
 dry-run は kit.json の完全性と全ファイル sha256 を検証し、組立計画を表示する。
-`--execute` は対象ボリューム明示 + 破壊確認フラグ必須で、現時点では
-materialize 本体の配線前であることを明示して**書き込み前に停止**する
-（rc=3）。対象ボリュームを推測しない。
+
+## Recovery 内 materialize 配線（2026-12-09 実装）
+
+hao 大元の入口を確認した結果、組立は自前実装ではなく hao の既存経路に
+接続するのが正解だった:
+
+- `pipeline/materialize.py` は overlay 生成（宣言ファイルの合成）であり、
+  インストール入口ではない。overlay は kit staging 時（ホスト側）に
+  materialise され、対象上でしか作れないもの（kc.link / kc.bind /
+  cryptex.build / hao.stamp）は deferred として組立時に実行される。
+- 対象 Recovery での入口は `hao install` が呼ぶ
+  `kit/assembly-source/golden-assemble.sh KIT LOCAL --disk diskN
+  --confirm-disk diskN --no-cryptex-cache`。KIT は
+  `golden-run --stage-kit` が作る relocatable kit（kit.json schema 1 +
+  assembly-source/ + py-x86_64/ + site/ + hooks/ + post/）。
+- golden-image.py の段順: layout（GPT+APFS）→ golden-system（System
+  materialize）→ group-volumes（Data/Preboot/Recovery/VM）→
+  golden-finalize（firmlinks、Tahoe Intel kext、27 kernel）→
+  boot-and-esp（Tahoe Preboot/Recovery、OpenCore ESP）→ hardware →
+  recipes（darwin27-kernel: prelinked KC 配置 or リンク、
+  golden-gate-userspace cryptex 等）→ cache-build/install → snapshot
+  （bless）→ posts（opencore-generic、reims-vgpu-kexts、hao-opencore =
+  kc-binder bind + IntelCommpage stamp）→ efi-bundle。
+- 環境前提（hao builder.py environment_refusal と同一）: root、
+  SIP ファイルシステム保護オフ、AMFI 緩和
+  （amfi_get_out_of_my_way=1）。インストーラ ESP の config がこれを
+  用意する前提で、recovery-install.sh は実行前に検査して止める。
+
+`recovery-install.sh --execute` の配線:
+
+```sh
+sh /Volumes/GGKIT/scripts/recovery-install.sh --kit /Volumes/GGKIT   --target-disk disk2 --work /Volumes/GGWORK/gg-local   --execute --i-understand-this-erases-the-target
+```
+
+1. kit 検証（FAT32 分割ファイルは part hash 検証後 --work へ再結合）
+2. kit Python x86_64 を --work/py へ展開
+3. `patches.py plan sets/generic-reims.txt targets/generic.json
+   26B131/25G342 --packs base,generic,gpu-reims-vgpu` 成功必須
+   （kit 組立時に pack を hao subset へ overlay 済み: GPUS 語彙、
+   packs/gpu-reims-vgpu.json、patches/reims-vgpu-kexts、
+   sets/generic-reims.txt、target facts.gpu。hao checkout は不変）
+4. self-built/prelinked KC を prelinked.json と照合し、hao-kit の
+   darwin27-kernel hook 内 prelinked/ と一致必須
+5. `hao-kit/assembly-source/golden-assemble.sh hao-kit <work>/local
+   --disk <diskN> --confirm-disk <diskN> --no-cryptex-cache`
+   （--resume 対応。対象ディスクは明示必須・全体ディスクのみ、
+   kit/work が対象ディスク上なら拒否、DiskTarget が消去前に再検査）
+
+hao-kit が kit に無い場合（現状）は不足一覧を出して**書き込み前に
+rc=3 で停止**する。kit 内の inputs / self-built は staging の入力で
+あって、それ自体は組立入力ではない。kit 組立は
+`build-installer-kit.py --hao-kit <stage-kit出力>` で取り込む。
+
+## インストーラ像詰め込み（2026-12-09 実装）
+
+`scripts/pack-installer-image.py`: GPT 像 1 本に 3 パーティション
+（全 FAT32。Linux で作れて OpenCore と Recovery の両方が読める唯一の
+形式。hao stick の kit パーティションは Mac で書くため HFS+）。
+
+| # | 名前 | 内容 |
+|---|---|---|
+| 1 | ESP | EFI/BOOT/BOOTX64.EFI + EFI/OC（generic config、VirtualSMC、HfsPlus、--reims-set で kext set 注入） |
+| 2 | GGRECOVERY | com.apple.recovery.boot/BaseSystem.dmg（+chunklist） |
+| 3 | GGKIT | kit ディレクトリ verbatim |
+
+- ESP は `--esp DIR`（EFI/ ツリー verbatim）か、OpenCore zip +
+  `--config`（generic config は hao opencore-generic の生成物。発明
+  しない）+ VirtualSMC zip / HfsPlus.efi から組立。
+- BaseSystem 無しは不足明示で停止。`--allow-missing-recovery` は
+  OpenCore picker 到達だけを見る起動テスト用。
+- FAT32 の 4GiB 制限: IPSW / InstallAssistant は既定で不足一覧を出して
+  停止。`--split-oversize` で .partNNN 分割 + split-manifest.json を
+  付け、recovery-install.sh が検証・再結合する。
+- 組立 work は所有者/フラグが要るため HFS+/APFS 必須で、像の FAT32 上
+  には置けない。VM では別途書き込み可能ディスクを --work に渡す。
+- mkfs.vfat / mtools が無ければ明示して停止（install や sudo はしない）。
 
 ## 検証済み（2026-12-09、ローカル）
 
@@ -109,18 +184,50 @@ materialize 本体の配線前であることを明示して**書き込み前に
   未実測）。
 - 本リポジトリの合成テスト（fetch/kit/recovery dry-run）:
   `python3 -m unittest discover -s scripts/self-installer/tests`
+- 分担3（2026-12-09）: recovery --execute 配線と pack の合成テスト追加
+  （stub golden-assemble.sh が --disk/--confirm-disk を受けること、
+  hao-kit 無し rc=3、対象未指定・パーティション指定 rc=2、GPT 3 分割と
+  FAT32 分割）。ローカル 13 件中 11 合格・pack 2 件 skip（mtools 無し）、
+  Arch で 13 件全合格。実 kit（inputs 7/8、IPSW 未完）で overlay plan
+  rc=0・18 recipe（reims-vgpu-kexts が opencore-generic と
+  hao-opencore の間）、recovery dry-run は hash 全件一致・不足一覧で
+  NOT READY rc=1。
 
 ## 残ブロッカー
 
 1. 自前生成物一式が未生成。特に prelinked KC は Tahoe guest 内の
    kmutil リンクが要り、guest の sudo が必要な段はユーザ入力が要る
    （推測禁止）。guest はコピー／別領域で作業し、既存 VM は壊さない。
-2. Recovery 内 materialize 本体の配線（hao pipeline の組立入口を
-   Recovery-only 実行に接続する部分）。recovery-install.sh は
-   その手前で明示停止する。
+2. hao relocatable kit の staging（golden-run --stage-kit）。自前生成物
+   一式（上記 1）が揃わないと staging できず、recovery-install.sh
+   --execute は不足一覧を出して書き込み前に rc=3 で停止する。
 3. kc-binder 単独（binder-only）で bind した KC のブート未証明。
    記録済み kernel_repair_efi との一致確認が先。
 4. generic プロファイル自体が上流未証明（QEMU インストール→初回ブート）。
    reims-vgpu pack も Darwin 27 実イメージ未検証。
-5. インストーラ像への詰め込み（Recovery BaseSystem + ESP + kit を
-   1 像にする工程）は未実装。kit ディレクトリまでは本スクリプトで作れる。
+5. Tahoe BaseSystem.dmg の取り出し（InstallAssistant.pkg から）と
+   generic ESP config の生成（hao opencore-generic）。揃うまでは
+   GGRECOVERY 空の像で OpenCore picker 到達までしか確認できない。
+
+## 分担3 実測（2026-12-09、Arch）
+
+- 実 kit 組立: inputs 7/8（InstallAssistant 25G342 は完了・sha256 一致で
+  staging、IPSW は .part 未完）、artifacts は reims set のみ、525+ files、
+  complete=False、不足 14 件を明示。overlay plan rc=0・18 recipe。
+- インストーラ像: 実 kit を `--split-oversize`（InstallAssistant 18GiB を
+  6 分割）+ 既存実験 ESP（reims kext 入り、起動テスト用に ShowPicker
+  のみ true 化したコピー）+ GGRECOVERY 空で pack 成功。像 23,244,832,768
+  bytes、GPT 3 分割（ESP 512MiB / GGRECOVERY 512MiB / GGKIT 20.6GiB）。
+  pack の一時領域は --out の隣に置く（/tmp tmpfs quota で実測失敗→修正）。
+- QEMU 起動: LSM 同梱 QEMU 11.1.90、q35/KVM、Skylake-Client-noTSX-IBRS、
+  NVMe 接続、対象は空 80GiB qcow2。OVMF → ESP → OpenCore picker
+  （OpenCanopy）到達を screendump で確認。エントリは Reset NVRAM のみ
+  （Recovery 無しのため想定通り）。**Recovery 到達は未検証**。
+- BaseSystem 取り出し調査: InstallAssistant.pkg（xar）→ SharedSupport.dmg
+  （bsdtar で取り出し可）→ MobileAsset zip → BaseSystem.dmg は
+  payloadv2 チャンク内包で平文では存在しない。hao の tahoe_basesystem
+  row は `pipeline/unpack/donor-inputs` が basesystem patch から再構築し
+  Apple chunklist で検証する生成物であり、Linux 単独では得られない。
+  Recovery 入り像は donor-inputs 実行（macOS 側）待ち。
+- 未検証: Recovery 内での recovery-install.sh 実走（dry-run/execute とも
+  合成テストのみ）、golden-assemble.sh 実走、実インストール、初回ブート。

@@ -13,7 +13,13 @@ only stages and checks files -- it never writes to a disk or volume.
 KIT_DIR layout:
   inputs/          verified downloads (hardlink with --link, else copy)
   self-built/      artifacts produced in the Tahoe guest (see inputs.json)
-  hao-patcher/     pipeline + kc-binder + patches needed in Recovery (subset)
+  hao-patcher/     pipeline + kc-binder + patches needed in Recovery (subset,
+                   with the gpu-reims-vgpu pack overlaid: GPUS vocabulary,
+                   packs/gpu-reims-vgpu.json, patches/reims-vgpu-kexts,
+                   sets/generic-reims.txt, target facts.gpu)
+  hao-kit/         hao relocatable kit from golden-run --stage-kit, when
+                   --hao-kit is given; recovery-install.sh --execute runs
+                   its assembly-source/golden-assemble.sh onto the target
   packs/           gpu-reims-vgpu pack from this repo
   scripts/         recovery-install.sh + fetch-inputs.py + inputs.json
   kit.json         manifest: every staged file with sha256, missing list
@@ -54,7 +60,10 @@ SELF_BUILT = [
 # hao-patcher subset the Recovery assembly needs (pure Python / recipes).
 HAO_SUBSET = [
     "pipeline/patches.py", "pipeline/prelinked_kc.py", "pipeline/materialize.py",
-    "pipeline/ledger.py", "pipeline/profiles/generic.json",
+    "pipeline/ledger.py", "pipeline/lock.py", "pipeline/inputs",
+    "pipeline/incremental.py", "pipeline/manifest.py",
+    "src/host-tools/edit-engine/src/spec.py",
+    "pipeline/profiles/generic.json",
     "pipeline/targets/generic.json", "pipeline/sets", "pipeline/order.txt",
     "src/kernel/kc-binder", "src/kernel/foundation/commpage_build.py",
     "patches", "packs",
@@ -96,6 +105,58 @@ def stage_tree(src, dst, link=False):
     return out
 
 
+def overlay_reims_pack(out):
+    """Overlay packs/gpu-reims-vgpu into the staged hao-patcher subset so
+    `patches.py plan sets/generic-reims.txt targets/generic.json
+    26B131/25G342 --packs base,generic,gpu-reims-vgpu` succeeds in
+    Recovery. Mirrors the upstream changes listed in the pack README;
+    the hao checkout itself is never modified. Returns staged paths."""
+    pack = REPO / "packs" / "gpu-reims-vgpu"
+    base = out / "hao-patcher"
+    if not pack.is_dir() or not (base / "pipeline" / "patches.py").is_file():
+        return []
+    staged = []
+    # 1. GPUS vocabulary in the staged patches.py copy only.
+    pp = base / "pipeline" / "patches.py"
+    text = pp.read_text()
+    if "'reims-vgpu'" not in text:
+        anchor = "'amd-terascale', 'amd-gcn', 'amd-polaris', 'amd-vega', 'amd-navi')"
+        if anchor not in text:
+            raise SystemExit("patches.py GPUS anchor not found; overlay needs updating")
+        pp.write_text(text.replace(anchor, anchor[:-1] + ", 'reims-vgpu')"))
+    staged.append(pp)
+    # 2. pack + recipe.
+    dst = base / "packs" / "gpu-reims-vgpu.json"
+    stage_file(pack / "pack.json", dst); staged.append(dst)
+    staged += stage_tree(pack / "patches" / "reims-vgpu-kexts",
+                         base / "patches" / "reims-vgpu-kexts")
+    # 3. set: generic + reims-vgpu-kexts after opencore-generic.
+    generic = base / "pipeline" / "sets" / "generic.txt"
+    if generic.is_file():
+        lines = generic.read_text().splitlines()
+        out_lines = []
+        for line in lines:
+            out_lines.append(line)
+            if line.strip() == "opencore-generic":
+                out_lines.append("reims-vgpu-kexts")
+        dst = base / "pipeline" / "sets" / "generic-reims.txt"
+        dst.write_text("\n".join(out_lines) + "\n")
+        staged.append(dst)
+    # 4. target facts.gpu so the recipe's requires are met.
+    target = base / "pipeline" / "targets" / "generic.json"
+    if target.is_file():
+        data = json.loads(target.read_text())
+        data.setdefault("facts", {})["gpu"] = ["reims-vgpu"]
+        target.write_text(json.dumps(data, indent=1) + "\n")
+        staged.append(target)
+    # staged list may already hold pp/target via HAO_SUBSET; dedupe by path
+    seen, uniq = set(), []
+    for p in staged:
+        if p not in seen:
+            seen.add(p); uniq.append(p)
+    return uniq
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--inputs", required=True, help="dir filled by fetch-inputs.py")
@@ -105,6 +166,9 @@ def main(argv=None):
     ap.add_argument("--allow-incomplete", action="store_true",
                     help="stage anyway and record what is missing in kit.json")
     ap.add_argument("--link", action="store_true", help="hardlink inputs instead of copying (same filesystem)")
+    ap.add_argument("--hao-kit", default="",
+                    help="hao relocatable kit dir (golden-run --stage-kit output) to stage as hao-kit/; "
+                         "without it the kit cannot assemble and recovery-install.sh --execute stops rc=3")
     args = ap.parse_args(argv)
 
     manifest = json.loads((HERE / "self-installer" / "inputs.json").read_text())
@@ -140,6 +204,7 @@ def main(argv=None):
         staged += stage_tree(src, out / "self-built" / rel, args.link)
         print(f"self-built {rel}")
 
+    overlay = []
     if args.hao_patcher:
         hao = Path(args.hao_patcher).expanduser()
         for rel in HAO_SUBSET:
@@ -149,8 +214,24 @@ def main(argv=None):
                 continue
             staged += stage_tree(src, out / "hao-patcher" / rel)
         print("hao-patcher subset staged")
+        overlay = overlay_reims_pack(out)
+        staged += overlay
+        if overlay:
+            print("gpu-reims-vgpu pack overlaid into hao-patcher subset")
     else:
         missing.append("hao-patcher subset (--hao-patcher not given)")
+
+    if args.hao_kit:
+        hao_kit = Path(args.hao_kit).expanduser()
+        for rel in ("kit.json", "assembly-source/golden-assemble.sh",
+                    "py-x86_64/bin/python3.12", "hooks", "post"):
+            if not (hao_kit / rel).exists():
+                missing.append(f"hao-kit {rel} (not in {hao_kit})")
+        if (hao_kit / "kit.json").is_file():
+            staged += stage_tree(hao_kit, out / "hao-kit", args.link)
+            print("hao-kit staged")
+    else:
+        missing.append("hao-kit relocatable kit (--hao-kit not given; golden-run --stage-kit)")
 
     pack = REPO / "packs" / "gpu-reims-vgpu"
     if pack.is_dir():
@@ -159,7 +240,7 @@ def main(argv=None):
     else:
         missing.append("packs/gpu-reims-vgpu")
 
-    for name in ("recovery-install.sh", "fetch-inputs.py"):
+    for name in ("recovery-install.sh", "fetch-inputs.py", "pack-installer-image.py"):
         src = HERE / name
         if src.is_file():
             stage_file(src, out / "scripts" / name)
@@ -167,11 +248,13 @@ def main(argv=None):
     stage_file(HERE / "self-installer" / "inputs.json", out / "scripts" / "inputs.json")
     staged.append(out / "scripts" / "inputs.json")
 
+    staged = sorted(set(staged))
     kit = {
         "format": 1,
         "golden_build": manifest.get("golden_build"),
         "donor_build": manifest.get("donor_build"),
         "profile": "generic+gpu-reims-vgpu",
+        "hao_overlay": [p.relative_to(out).as_posix() for p in overlay],
         "complete": not missing,
         "missing": missing,
         "files": [
