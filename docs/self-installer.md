@@ -459,3 +459,10 @@ amfi_get_out_of_my_way=1 / amfi_force_policy=8 を入れる
 QEMU 側は q35,sata=off（AHCI 有効だと AbortCommands スパム）、
 isa-applesmc、NVMe 接続、usb-kbd/usb-tablet で monitor sendkey
 Enter が picker・Language 画面とも効く。
+
+disk 列挙順は boot ごとに反転する（disk0=work 171.8GB の回と
+disk0=target 85.9GB の回を実測）。diskN を決め打ちして
+eraseDisk するとインストーラ像自体を消す事故が起きた。
+scripts/gg-run.sh は容量で work/target を選び、GGKIT の在る
+ディスクと一致したら止まる。GGKIT ルートへ置いて Recovery
+Terminal で `sh /Volumes/GGKIT/gg-run.sh`。
