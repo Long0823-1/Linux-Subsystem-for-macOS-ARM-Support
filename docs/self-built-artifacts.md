@@ -106,3 +106,26 @@ wifijoin, ssdinstall の出力 18 ファイル）は全てビルド成功、全�
   SDK 26.5 互換 patch。docs/hao-runtime-payload.md）。実イメージでの
   ブート・変換実行は未検証。
 - 生成物一式での kit 組立・Recovery 組立・ブート。
+
+## sudo 後の生成（2026-12-09 続き）
+
+guest 管理者 sudo（stdin 経由のみ、値は記録しない）で kc-sys ツリーを
+root 所有化し、kc-hook Intel 分岐そのままに kmutil リンクした。
+
+- BootKernelExtensions.kc: 67,043,328 bytes、members 203
+  （kernel-only 18MB から解消）、sha256 `f2056434…`
+- BootKernelExtensions.kc.elides: 7,245 bytes、sha256 `0269cc4c…`
+- SystemKernelExtensions.kc: 369,180,672 bytes、sha256 `78cbe2ee…`
+- prelinked.json 生成済み（kernel sha256 `3c931751…` と対応）。
+  Arch `artifacts/prelinked/` へ回収。
+- complete-profile（26B131、Boot KC + Rosetta dyld cache + KDK donors）
+  rc=0。IntelCommpage.kext ビルド・署名済み（commpage_abi.hpp 含む）。
+  third-party sparse コピーに source.json（pin commit）が必要だった。
+- build-repairs rc=0: Kernel Patch 4 件 + IntelCommpage.kext の
+  EFI/OC ツリー。repair-binding profile も生成済み。
+- hao-runtime payload は別分担で生成済み（f1241d8）。
+- kit 再組立: 不足は hao-kit（golden-run --stage-kit）のみ見込み。
+- BaseSystem 入りインストーラ像（2.68GB）を pack し QEMU 起動:
+  OpenCore picker に GGRECOVERY (dmg) エントリ表示を確認。
+  Recovery 本体到達・実インストール・初回ブートは未検証
+  （picker 選択の自動化が未完、ShowPicker=False でも picker 表示）。
