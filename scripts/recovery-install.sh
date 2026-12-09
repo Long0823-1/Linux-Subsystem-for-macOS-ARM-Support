@@ -62,13 +62,32 @@ uname -a || true
 sw_vers 2>/dev/null || echo "(not macOS: dry-run checks only)"
 echo "kit: $KIT  target-disk: ${TARGET_DISK:-<not given>}  work: ${WORK:-<not given>}  execute: $EXECUTE"
 
-# Step 1: kit completeness + hashes. python3 in Recovery is 3.9; keep this
-# check 3.9-compatible. The kit Python (3.12) is for the pipeline itself.
+# Step 0: Python. Tahoe Recovery has NO python3 in PATH (measured
+# 2026-12-09: "python3: command not found"), so unpack the kit CPython
+# first and use it for every check below.
+PYBIN=$(command -v python3 || true)
+if [ -z "$PYBIN" ]; then
+    PYBASE="${WORK:-${TMPDIR:-/tmp}/gg-recovery}"
+    mkdir -p "$PYBASE"
+    if [ ! -x "$PYBASE/py/bin/python3.12" ]; then
+        PYTAR0=""
+        for c in "$KIT"/inputs/cpython-*-x86_64-apple-darwin-install_only.tar.gz; do
+            [ -f "$c" ] && PYTAR0="$c" && break
+        done
+        [ -n "$PYTAR0" ] || { echo "no python3 and kit has no CPython tarball" >&2; exit 3; }
+        mkdir -p "$PYBASE/py"
+        tar -xzf "$PYTAR0" -C "$PYBASE/py" --strip-components=1
+    fi
+    PYBIN="$PYBASE/py/bin/python3.12"
+fi
+"$PYBIN" --version
+
+# Step 1: kit completeness + hashes.
 # Files split for a FAT32 kit volume (split-manifest.json, written by
 # pack-installer-image.py --split-oversize) are verified by part hash and,
 # when --work is given, rejoined there; the joined file is hash-checked
 # against kit.json like any other staged file.
-python3 - "$KIT" "$WORK" <<'PY'
+"$PYBIN" - "$KIT" "$WORK" <<'PY'
 import hashlib, json, os, sys
 kit, work = sys.argv[1], sys.argv[2]
 data = json.load(open(os.path.join(kit, "kit.json")))
@@ -200,7 +219,7 @@ else
 fi
 
 # Step 4: prelinked KC verification (self-built copy vs its manifest).
-python3 - "$KIT" <<'PY'
+"$PYBIN" - "$KIT" <<'PY'
 import hashlib, json, os, sys
 kit = sys.argv[1]
 base = os.path.join(kit, "self-built", "prelinked")
@@ -247,7 +266,7 @@ if [ -z "$hook_prelinked" ]; then
     echo "staging on a builder that links as root. Stopping before any write." >&2
     exit 3
 fi
-python3 - "$KIT/self-built/prelinked/prelinked.json" "$hook_prelinked/prelinked.json" <<'PY'
+"$PYBIN" - "$KIT/self-built/prelinked/prelinked.json" "$hook_prelinked/prelinked.json" <<'PY'
 import json, sys
 a = json.load(open(sys.argv[1])); b = json.load(open(sys.argv[2]))
 if a.get("files") != b.get("files") or a.get("kernel_sha256") != b.get("kernel_sha256"):
