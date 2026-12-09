@@ -283,44 +283,24 @@ print("hao-kit prelinked set matches self-built set")
 PY
 
 # FAT32 kit volumes carry oversize files as .partNNN splits; the hao
-# pipeline opens the original paths, so materialize a symlink forest of
-# hao-kit on the work volume with split files rejoined as real files.
+# pipeline opens the original paths and writes through some of them, so
+# materialize a real local copy of hao-kit on the work volume with split
+# files rejoined in place. (A symlink forest failed: finalize hit
+# "Too many levels of symbolic links" in the extensions donor tree.)
 if find "$HAOKIT" -name '*.part[0-9][0-9][0-9]' -print -quit 2>/dev/null | grep -q .; then
-    echo "materializing local hao-kit (symlink forest + rejoined splits)"
-    "$PYBIN" - "$HAOKIT" "$WORK/hao-kit-local" <<'PYEOF'
+    echo "materializing local hao-kit (real copy + rejoined splits)"
+    rm -rf "$WORK/hao-kit-local"
+    ditto "$HAOKIT" "$WORK/hao-kit-local"
+    "$PYBIN" - "$WORK/hao-kit-local" <<'PYEOF'
 import os, shutil, sys
-src, dst = sys.argv[1], sys.argv[2]
-if os.path.isdir(dst):
-    shutil.rmtree(dst)
+dst = sys.argv[1]
 parts = {}
-for root, dirs, files in os.walk(src):
-    rel = os.path.relpath(root, src)
-    out = dst if rel == "." else os.path.join(dst, rel)
-    os.makedirs(out, exist_ok=True)
-    # Preserve the kit's own symlinks verbatim (relative targets inside
-    # kext bundles etc.); absolutizing them creates link loops.
-    for name in list(dirs):
-        sp = os.path.join(root, name)
-        if os.path.islink(sp):
-            os.symlink(os.readlink(sp), os.path.join(out, name))
-            dirs.remove(name)
+for root, dirs, files in os.walk(dst):
     for name in files:
-        sp0 = os.path.join(root, name)
-        if os.path.islink(sp0):
-            os.symlink(os.readlink(sp0), os.path.join(out, name))
-            continue
-        sp = os.path.join(root, name)
         if len(name) > 8 and name[-8:-3] == ".part" and name[-3:].isdigit():
             orig, idx = name[:-8], name[-3:]
-            parts.setdefault(os.path.join(out, orig), []).append((int(idx), sp))
-        elif rel.split(os.sep)[0] == "assembly-source" or (
-            rel == "." and name in ("kit.json", "declared.json", "copy-inventory.json")
-        ):
-            # golden-assemble resolves ${KIT} from its own realpath; a
-            # symlinked entry script would point back at the FAT kit.
-            shutil.copy2(sp, os.path.join(out, name))
-        else:
-            os.symlink(sp, os.path.join(out, name))
+            parts.setdefault(os.path.join(root, orig), []).append(
+                (int(idx), os.path.join(root, name)))
 for orig, lst in sorted(parts.items()):
     lst.sort()
     print("rejoin", orig, len(lst), "parts")
@@ -328,6 +308,8 @@ for orig, lst in sorted(parts.items()):
         for _, sp in lst:
             with open(sp, "rb") as pf:
                 shutil.copyfileobj(pf, fh, 1 << 20)
+    for _, sp in lst:
+        os.unlink(sp)
 PYEOF
     HAOKIT="$WORK/hao-kit-local"
 fi
