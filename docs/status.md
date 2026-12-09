@@ -1,0 +1,47 @@
+# 状態 (2026-12-09)
+
+## 結論
+
+Golden Gate 本体の起動はまだできていない。ブロッカーは hao-patcher の
+リリースキット未公開であり、こちら側の VM 組み立て・フロント流用の器は用意できた。
+
+## 検証済み
+
+- Golden Gate = macOS 27、Apple Silicon 専用 (最新 27.2.1 / 26B131)。
+- hao-patcher 方式の把握: Golden Gate System/Data + Darwin 27 x86_64 カーネル +
+  Tahoe 由来 Intel kext/ブート + OCLP + hao-runtime (ARM 専用プログラム変換)。
+  `generic` プロファイルは iMac20,1 / OVMF + OpenCore / QEMU 向け。
+- Arch 実機 (x86_64, KVM) で分離ディレクトリ `~/golden-gate-x86-exp/vm` に
+  x86_64 VM の器を組み立て:
+  - reims-ctl create (空 80G qcow2) → OpenCore 1.0.8 イメージ + OVMF_CODE/VARS 生成
+  - OpenCore の提示モデルは iMac20,1 (hao generic と同モデル)
+  - 8 vCPU / 16G / q35 / KVM / reims-vgpu / NVMe ディスク
+  - headless 起動で QEMU 実行、reims-vgpu デバイス初期化、
+    OVMF (BdsDxe) が OpenCore の NVMe ブートエントリをロードするところまで確認。
+    空ディスクのため OS 起動はなし (想定通り)。停止・電源断も確認。
+  - 起動には LSM ランタイムの QEMU と共有ライブラリが必要だった:
+    `REIMS_CTL_QEMU=~/LSM/LSM-Runtime/runtime/reims-ctl/qemu/current/bin/qemu-system-x86_64`
+    `LD_LIBRARY_PATH=~/LSM/LSM-Runtime/deps/usr/lib`
+- 既存 LSM 本体・Tahoe VM は無変更。ARM64 guest 方式はユーザ訂正により中止
+  (IPSW 部分ダウンロードのみ残置、VM 未作成)。
+
+## できていないこと・理由
+
+- **Golden Gate イメージの組み立て**: hao-patcher リリース
+  (lythka/hao-assets) が未公開で `hao create-installer` が使えない。
+  ソース構築は Apple Silicon Mac + arm64 builder VM が前提で、手元に無い。
+- **QEMU へのインストール〜初回ブート**: hao 側でも generic プロファイルの
+  QEMU インストールは未証明。リリース公開後に本リポジトリで検証する。
+- **フロント統合**: LSM submodule 取り込みと差分計画 (`patches/README.md`) まで。
+  provisioner への Golden Gate プロファイル追加は実イメージ検証後。
+- reims-vgpu ドライバが Darwin 27 でロードできるか、guest agent が
+  Golden Gate 上で動くかは未検証。
+
+## 次の手順 (リリース公開後)
+
+1. macOS 13+ の Mac (Tahoe guest でも可否要検証) で
+   `hao create-installer --profile generic` により USB インストーラ像を作る。
+2. `scripts/assemble-vm.sh --installer <像>` で VM に差し込み起動、
+   Recovery Terminal で `/Volumes/HAO/install`。
+3. 初回ブート、Setup Assistant、ARM 専用プログラムの変換実行を確認。
+4. LSM フロント (Manager/Window・Desktop) へ接続し、guest agent 動作を確認。

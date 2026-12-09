@@ -1,0 +1,7 @@
+*.ipsw
+*.dmg
+*.img
+*.qcow2
+vm/
+golden-gate-x86-exp/
+hao-*/
