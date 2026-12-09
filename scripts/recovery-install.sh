@@ -302,6 +302,12 @@ for root, dirs, files in os.walk(src):
         if ".gg-part-" in name:
             orig, _, idx = name.partition(".gg-part-")
             parts.setdefault(os.path.join(out, orig), []).append((int(idx), sp))
+        elif rel.split(os.sep)[0] == "assembly-source" or (
+            rel == "." and name in ("kit.json", "declared.json", "copy-inventory.json")
+        ):
+            # golden-assemble resolves ${KIT} from its own realpath; a
+            # symlinked entry script would point back at the FAT kit.
+            shutil.copy2(sp, os.path.join(out, name))
         else:
             os.symlink(sp, os.path.join(out, name))
 for orig, lst in sorted(parts.items()):
