@@ -5,3 +5,5 @@
 vm/
 golden-gate-x86-exp/
 hao-*/
+__pycache__/
+*.pyc
