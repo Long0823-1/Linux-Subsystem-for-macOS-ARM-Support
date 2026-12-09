@@ -304,3 +304,73 @@ macOS の mount の代わりに 7-Zip 26.06 が APFS イメージを直接読め
   Payload の実展開は未実施（pbzx は大元 `pipeline/unpack/pbzx.py` が読める）。
 
 sudo はこの分担では不要だった（全工程ユーザ権限）。
+
+## stage-kit 実測（2026-12-09、hao-kit staging 準備）
+
+`golden-run --stage-kit` の要求を大元コードで確定した:
+
+- 入口: `pipeline/golden-run pipeline/assemblies/<assembly>.json --stage-kit
+  --work WORK --record RECORD`。VM・repo 不要。kit は WORK/share
+  （kit.json schema 1 + assembly-source/golden-assemble.sh + py/ +
+  py-x86_64/ + site/ + hooks/ + post/ + overlay-plan.json +
+  overlay-files/ + cryptex-cache/ 等）。
+- disk guard: kit は 90GB 必要・floor 既定 150GB（`HAO_DISK_FLOOR_GB` で
+  下げられる。`KIT_ON_DRIVE` 設定時は need 15GB）。guest 空き約 98GiB
+  でも APFS clone で実消費は小さい（store 27G 表示でも空き不変を実測）。
+- `pipeline/stages/inputs.sh` が row を checked copy（lock.py stage、
+  cp -Rpc clone）で staging: kdk、fl、oclp_source tar（OCLP source 展開 +
+  psp_2.0.5）、python_arm64 / python_x86_64、python_site、set の recipe
+  入力 row 全件。assembly inputs の donor 5 役は assembly-inputs/ へ ditto。
+- build-efi.py（base qemu_reference: qemu_reference_efi row +
+  opencore_release）で assembly-source/esp を作る。
+- overlays: staged filesystem.dmg を read-only attach し materialize
+  （edit-engine store は store/cache/edit-engine-store）。optional
+  キャッシュ系（user-template / font-registry / icon-caches / user-seed）
+  は row 不在で skip され、materialize 側では unresolved として残るが
+  set 外のため組立には入らない。
+- cryptex-cache: `--no-cryptex-cache` で省略可（kit は対象で seal する）。
+- prelinked KC: store/cache/kc/KEY（key は row hash・OCLP rev・target・
+  assembly-source・darwin27-kernel hook で決まる）から
+  hooks/NN-darwin27-kernel/prelinked/ へ配置。無いと警告のみで kit は
+  出るが Recovery ではリンクできない。`--link-on-target` は root
+  リンク前提で Recovery 不可。自前 KC は一度 staging して key/lines を
+  確定し、prelinked_kc.store_entry で登録して再 staging する手順になる。
+- source identity: .git が無いコピーでは `.hao-source`
+  （{"commit": ...}）が要る。swaps gate は ledger 不在なら素通り。
+
+guest 別領域 `~/gg-exp/stagekit/hao` に作業用 checkout を作り
+（原本 `~/gg-exp/hao-patcher` 不変）、reims-vgpu pack を overlay
+（packs/gpu-reims-vgpu.json、patches/reims-vgpu-kexts、
+profiles/generic-reims.json、sets/generic-reims.txt、order.txt 挿入、
+target facts.gpu、GPUS 語彙、assembly generic-reims-26B131.json、
+row reims_vgpu_guest_set 新設）した。plan は 18 recipe
+（reims-vgpu-kexts が opencore-generic と hao-opencore の間）rc=0。
+
+store/artifacts 配置へ対応付けた row の検証結果（lock.py path で
+hash + check 行まで確認）:
+
+- pin 一致: darwin27_kernel、golden_gate_userspace、donor 5 役、
+  tahoe_kmutil、tahoe_kc_builder、kdk、opencore_release、psp_2.0.5、
+  python_arm64（新規ダウンロード、pin 一致）、python_x86_64、
+  python_site（wheel 13 件を pin URL から取得し python-site make、
+  content hash pin 一致）。
+- re-pin（自前 hash、作業用 checkout のみ）: shim 4 件
+  （shims-pinned 版）、hao_runtime（manifest_sha256 も更新）、
+  kernel_repair_efi、kernel_repair_binding、intel_commpage_abi、
+  codeid_carrier（src/build codeid、hao-compat tree 使用）、fl
+  （src/build fl）、reims_vgpu_guest_set。
+- 未生成: oclp_source（OCLP upstream + target.patch から
+  oclp-source-rebuild で tar 化する row）と qemu_reference_efi
+  （oclp_source + opencore/virtualsmc/hfsplus から qemu-reference で生成）。
+  この 2 row が無いと inputs.sh / build-efi で停止し stage-kit は完走しない。
+
+materialize 単体実測（generic-reims、filesystem.dmg attach）:
+made 40 / deferred 56 / unresolved 684。unresolved の内訳は
+optional キャッシュ 680 件と hao_runtime 4 件
+（usr/lib/hao/if、aot-list、async-contract.json、
+libhao_async_contract.dylib: 自前 payload は units/AOT/async 無しのため
+不在。hao-runtime recipe は hook 側に残る見込みで、実組立での扱いは
+未検証）。
+
+未検証: stage-kit 完走、prelinked KC 登録と再 staging、hao-kit 回収と
+build-installer-kit.py --hao-kit での complete=True、Recovery 実走。
