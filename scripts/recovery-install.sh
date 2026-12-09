@@ -297,7 +297,18 @@ for root, dirs, files in os.walk(src):
     rel = os.path.relpath(root, src)
     out = dst if rel == "." else os.path.join(dst, rel)
     os.makedirs(out, exist_ok=True)
+    # Preserve the kit's own symlinks verbatim (relative targets inside
+    # kext bundles etc.); absolutizing them creates link loops.
+    for name in list(dirs):
+        sp = os.path.join(root, name)
+        if os.path.islink(sp):
+            os.symlink(os.readlink(sp), os.path.join(out, name))
+            dirs.remove(name)
     for name in files:
+        sp0 = os.path.join(root, name)
+        if os.path.islink(sp0):
+            os.symlink(os.readlink(sp0), os.path.join(out, name))
+            continue
         sp = os.path.join(root, name)
         if len(name) > 8 and name[-8:-3] == ".part" and name[-3:].isdigit():
             orig, idx = name[:-8], name[-3:]
