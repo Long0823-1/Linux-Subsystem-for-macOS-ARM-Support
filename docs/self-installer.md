@@ -66,8 +66,8 @@ scripts/fetch-inputs.py --dest ~/gg-self-installer-exp/inputs --check
 
 | 生成物 | 生成方法 | 状態 |
 |---|---|---|
-| darwin27_kernel | IPSW から `src/kernel/foundation` | 未生成 |
-| golden_gate_userspace | IPSW から `src/host-tools/userspace-payload` | 未生成 |
+| darwin27_kernel | IPSW から `src/kernel/foundation` | **生成済み**（2026-12-09、Arch Linux。下記分担1） |
+| golden_gate_userspace | IPSW から `src/host-tools/userspace-payload` | **生成済み**（2026-12-09、Arch Linux。下記分担1） |
 | darwin27_boot_kc（prelinked Boot+System KC） | bootstrap ビルドで kmutil リンク。既存 Tahoe guest でも kc-hook Intel 分岐でリンクできる設計。Linux 不可。Recovery の kmutil は kernel-only のため **prelinked 方式が本命**（`pipeline/prelinked_kc.py` が sha256 検証付きで配置） | 未生成 |
 | intel_commpage_abi / IntelCommpage.kext | KDK 25G342 + Rosetta cryptex（26B131 IPSW）から Tahoe guest の Xcode でビルド可。complete-profile → commpage-kext 低レベル経路で自前 KC 対応 | 未生成 |
 | kernel_repair_efi / binding | 純 Python。kc-binder は任意 Boot KC から repairs + commpage テーブル計算可（binder-only ブート未証明） | 合成テスト合格（下記） |
@@ -231,3 +231,76 @@ rc=3 で停止**する。kit 内の inputs / self-built は staging の入力で
   Recovery 入り像は donor-inputs 実行（macOS 側）待ち。
 - 未検証: Recovery 内での recovery-install.sh 実走（dry-run/execute とも
   合成テストのみ）、golden-assemble.sh 実走、実インストール、初回ブート。
+
+## 分担1 結果（2026-12-09、Arch 実機 `~/gg-self-installer-exp`）
+
+### ダウンロード検証
+
+IPSW は接続リセットが複数回起き、`fetch-inputs.py` の Range 再開を繰り返して
+完走した。`--check` で全 8 入力 `RESULT OK`（sha256 全件一致）:
+ipsw_27_0 25,595,954,706 bytes / installer 18,388,869,343 / kdk 1,181,028,172 /
+opencore_release 10,293,702 / virtualsmc_release 1,400,933 /
+ocbinarydata_hfsplus 37,892 / psp_2_0_5 853,972,480 / python_x86_64 24,837,706。
+ログ: `logs/fetch-loop.log`、`logs/fetch-check.log`。
+
+### golden_gate_userspace（Linux で生成可）
+
+大元 `src/host-tools/userspace-payload`（hao-patcher `eb2beab7`）は README 上
+macOS/APFS 前提だが、実コードの macOS 依存は `cp -c`（APFS clone）だけ。
+Arch では (1) blacktop/ipsw **3.1.737 linux_x86_64** 版（公式 checksums.txt と
+sha256 一致 `7ac425f5…`、BuildCommit `65ceb762…` は pin と一致）を
+`--ipsw-tool` で明示、(2) `cp -c` の `-c` を落とす shim を PATH 先頭に置く、
+の2点でそのまま完走した。AEA 復号は ipsw の pure Go 実装で Linux 動作。
+board は大元 `pipeline/make-on-mac` と同じ `j293ap`。
+
+生成物 `artifacts/golden_gate_userspace/payload/`（build.json / userspace.json 付き）:
+
+| role | member | size | sha256 |
+|---|---|---|---|
+| filesystem | 141-12228-174.dmg.aea | 14,289,993,728 | `6a7a7d1e4ddf03760b976527e9ede8585dc4c1357ce5127e9079445d274efbc1` |
+| os | 141-12293-176.dmg.aea | 2,894,069,760 | `51af8c0b45364da2c0156bf552645ebbb453672f75686263c087c337bee299f9` |
+| app | 141-12233-179.dmg | 54,525,952 | `a20efe96a8f94370f95062c83fca934125e4e5f4c4b752c52034c8622f71bfea` |
+| rosetta | 141-12278-177.dmg | 6,484,393,984 | `d2d35e62654a74b0eb9eaa71fe49733ca2d70c0b239af38054772f38b8d97551` |
+
+Rosetta cryptex は `payload/rosetta.dmg`（volume
+`FizzB26B131.RosettaSystemCryptex`）で、`System/Library/dyld/dyld_shared_cache_x86_64`
+（+ .01〜.06）を含むことを 7z 一覧で確認。clone が無いため `sources/` の
+原本と payload が二重に残り合計約 57GB。容量が要る場合は sources の
+`.aea` 原本から再生成できる。
+
+### darwin27_kernel（Linux で生成可、上流 row と一致）
+
+大元手順は filesystem イメージ内の `System/Library/Kernels/kernel` を
+`kernel-foundation kernel` で包む（`pipeline/make-on-mac` の kernel()）。
+macOS の mount の代わりに 7-Zip 26.06 が APFS イメージを直接読めたため、
+その1ファイルだけ抽出して包んだ:
+
+- `artifacts/darwin27_kernel/payload/kernel`: 21,128,776 bytes、
+  sha256 `3c9317518535791503970fbec322b9bba70e91f3a233536205ccd77b047ffc83`
+  — hao-patcher `pipeline/inputs/golden/26B131/darwin27_kernel` の pin と**完全一致**。
+- UUID `037e7b860ac83c67afb87c2c86435e9a`、
+  `Darwin Kernel Version 27.2.0 … xnu-13432.41.4~25/RELEASE_X86_64`。
+
+### InstallAssistant pkg / KDK dmg の中身確認
+
+- InstallAssistant-25G342.pkg: xar 形式で中身は `Bom` / `Payload`（17.9MB、
+  Install macOS Tahoe.app 21.7.12）/ `Scripts` / `PackageInfo`
+  （`com.apple.pkg.InstallAssistant.macOSTahoe`、version 25.6.342）/
+  `SharedSupport.dmg`（18,370,927,876 bytes）。BaseSystem/Recovery・
+  donor 本体は SharedSupport.dmg 側にある。大元 `pipeline/unpack` は
+  macOS ホスト前提（hdiutil attach、`aa extract`、RawImagePatch）で、
+  展開すると `tree/`（`usr/bin/kmutil` は donor-inputs 経由で
+  `tahoe_kmutil` row になる）、cryptex、`BaseSystem-x86_64.dmg`
+  （BXDIFF50 patch から bx50full.py で再構築）が得られる設計。
+  **SharedSupport.dmg の実展開は未実施**（実行リスク検査で停止。
+  進めるにはユーザ承認が要る）。ピーク約 60GB + pkg 分 18GB の空きが要る。
+- KDK dmg: 中身は `Kernel Debug Kit/KernelDebugKit.pkg` 1本。
+  内訳は `KDK.pkg`（Payload 1,168,676,984 bytes、pbzx 形式、
+  install-location `/Library/Developer/KDKs/KDK_26.7.3_25G342.kdk`、
+  4,189 files / 約 4.9GB）と `KDK_SDK.pkg`。PackageInfo の bundle 一覧は
+  `System/Library/Extensions/*.kext` が 893 種で、**kmutil と kernel は
+  KDK には無い**（kmutil は installer 側、kernel は IPSW 側）。
+  donor 候補はこの Intel kext 群で、installer の拡張ツリーへ overlay する。
+  Payload の実展開は未実施（pbzx は大元 `pipeline/unpack/pbzx.py` が読める）。
+
+sudo はこの分担では不要だった（全工程ユーザ権限）。
