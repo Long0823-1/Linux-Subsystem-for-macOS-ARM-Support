@@ -1,0 +1,4 @@
+# Fragment for hao pipeline/order.txt: insert after opencore-generic (its config.plist and
+# EFI/OC/Kexts must exist first) and before hao-opencore (which checks every ESP element's reason;
+# the Kernel > Add entries this recipe adds need reasons there, an upstream change).
+reims-vgpu-kexts                  # reims-vgpu guest kext set (Graft, ReimsGraphics, RgfxGate) into the ESP's OpenCore, sha256-checked against upstream set.toml; after opencore-generic, before hao-opencore; 26B131 only

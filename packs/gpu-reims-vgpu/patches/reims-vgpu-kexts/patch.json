@@ -1,0 +1,36 @@
+{
+ "pack": "gpu-reims-vgpu",
+ "stage": "post",
+ "target_step": {
+  "script": "apply.sh",
+  "reads": [
+   "row:reims_vgpu_guest_set"
+  ],
+  "writes": [],
+  "why": "Writes the reims-vgpu guest kext set into the EFI partition's OpenCore (EFI/OC/Kexts: Graft.kext, ReimsGraphics.kext, RgfxGate.kext, in the set's order) and their Kernel > Add entries in config.plist, after opencore-generic has written the generic model's config. The set is upstream's prebuilt x86_64 set (guest/prebuilt, set.toml); each executable is checked against the sha256 set.toml pins before anything is copied. Nothing on System or Data: RgfxGate installs the Metal bundle itself at boot."
+ },
+ "inputs": [
+  "reims_vgpu_guest_set"
+ ],
+ "status": "experiment",
+ "requires": {
+  "os": [
+   "26B131"
+  ],
+  "donor": [
+   "25G342"
+  ],
+  "cpu": [
+   "ssse3",
+   "sse4.1",
+   "sse4.2",
+   "popcnt"
+  ],
+  "gpu": [
+   "reims-vgpu"
+  ],
+  "firmware": [
+   "none"
+  ]
+ }
+}

@@ -1,0 +1,6 @@
+{
+ "comment": "Fragment for hao pipeline/targets/generic.json when the VM is given the reims-vgpu device: the only change is facts.gpu, from [] to [\"reims-vgpu\"], so requires.gpu [\"reims-vgpu\"] can be met (an unknown or absent fact meets nothing). \"reims-vgpu\" is a new GPU family: add it to GPUS in pipeline/patches.py with this pack's first recipe, as docs/requires.md prescribes. It is deliberately not amd-polaris: the host GPU here is an RX 570, but the guest never sees AMD PCI or AMD drivers; it sees the paravirtual 1234:5247 device and reims-vgpu's own kexts and Metal bundle, whatever host GPU Vulkan runs on.",
+ "facts_gpu": [
+  "reims-vgpu"
+ ]
+}

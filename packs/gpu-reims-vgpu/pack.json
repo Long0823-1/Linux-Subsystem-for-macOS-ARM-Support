@@ -1,0 +1,14 @@
+{
+ "format": 1,
+ "description": "reims-vgpu paravirtual GPU (PCI 1234:5247, steelbrain/reims-vgpu) for the generic VM image: the upstream guest kext set (Graft, ReimsGraphics, RgfxGate) injected through OpenCore, so Golden Gate's own Metal.framework finds the reims-graphics MTLDevice bundle RgfxGate installs under /Library/GPUBundles. No OCLP Metal stack and none of the HD 4000 Metal repairs: the guest driver is reims-vgpu's own and shader compilation happens on the host. Never detected (no OCLP patch set, no board id): select it by name, with the generic model pack. Experimental: not yet booted on Darwin 27 x86_64.",
+ "detect": {
+  "any_intel": true
+ },
+ "opt_in": true,
+ "oclp_patchsets": [],
+ "phase": "installer",
+ "proven_on": [],
+ "layer": "platform",
+ "kind": "gpu",
+ "platform": "generic-intel"
+}

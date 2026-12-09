@@ -1,0 +1,10 @@
+{
+ "comment": "Proposed hao profile generic-reims (pipeline/profiles/generic-reims.json): the generic software-graphics image plus the gpu-reims-vgpu pack, selected by name like the generic model pack. Not release: true until a Darwin 27 x86_64 boot proves it. Open point: generic-skip-hello (pack generic) skips the Metal-only hello because generic has no Metal device; with this pack there is one, so the set must drop generic-skip-hello or the recipe must learn to stand down when a Metal device exists. hao variants replace a recipe of the same pack only, so this needs an upstream decision; until then this profile would still skip hello (cosmetic, not blocking).",
+ "target": "generic",
+ "packs": [
+  "generic",
+  "gpu-reims-vgpu"
+ ],
+ "recipes": [],
+ "release": false
+}
