@@ -374,3 +374,20 @@ libhao_async_contract.dylib: 自前 payload は units/AOT/async 無しのため
 
 未検証: stage-kit 完走、prelinked KC 登録と再 staging、hao-kit 回収と
 build-installer-kit.py --hao-kit での complete=True、Recovery 実走。
+
+## Recovery 到達実測（2026-12-09）
+
+BaseSystem 入り像（kit-slim、2.68GB）で Tahoe Recovery 本体
+（Language 画面）到達を確認した。picker 選択が効かないように
+見えた原因は入力ではなく、自前 BaseSystem.dmg が未署名のため
+`Misc > Security > DmgLoading=Signed` で OpenCore が
+"OCB: Missing DMG signature, aborting" / "LoadImage failed -
+Unsupported" で picker へ戻っていたこと（OpenCore ログで確定）。
+`DmgLoading=Any` で GGRECOVERY (dmg) が起動する。
+pack-installer-image.py は pack する ESP コピーへ自動で
+DmgLoading=Any、csr-active-config=0x803、boot-args へ
+amfi_get_out_of_my_way=1 / amfi_force_policy=8 を入れる
+（recovery-install.sh --execute の環境ゲート条件。元 ESP は不変）。
+QEMU 側は q35,sata=off（AHCI 有効だと AbortCommands スパム）、
+isa-applesmc、NVMe 接続、usb-kbd/usb-tablet で monitor sendkey
+Enter が picker・Language 画面とも効く。

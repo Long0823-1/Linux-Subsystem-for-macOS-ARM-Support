@@ -37,6 +37,7 @@ import binascii
 import hashlib
 import json
 import os
+import plistlib
 import shutil
 import struct
 import subprocess
@@ -129,6 +130,46 @@ def mcopy(part_img, src, dst):
         run(["mcopy", "-i", str(part_img), "-o", str(src), "::" + dst])
 
 
+def fixup_esp_config(tree):
+    """Installer ESP must boot the self-built (unsigned) Tahoe BaseSystem
+    and Recovery must pass recovery-install.sh's environment gate.
+    Measured 2026-12-09: with Misc>Security>DmgLoading=Signed OpenCore
+    aborts the picker entry ("OCB: Missing DMG signature, aborting" /
+    "LoadImage failed - Unsupported") and returns to the picker, which
+    looks like dead keyboard input. DmgLoading=Any boots it. csr
+    0x803 (untrusted kexts + unrestricted filesystem + unauthenticated
+    root, hao's end-user value) and amfi boot-args are what
+    recovery-install.sh --execute requires. Applied to the packed copy
+    only; the source ESP/config is not modified."""
+    cfg_path = tree / "EFI" / "OC" / "config.plist"
+    if not cfg_path.is_file():
+        return
+    with open(cfg_path, "rb") as fh:
+        cfg = plistlib.load(fh)
+    changed = []
+    sec = cfg.setdefault("Misc", {}).setdefault("Security", {})
+    if sec.get("DmgLoading") != "Any":
+        sec["DmgLoading"] = "Any"; changed.append("DmgLoading=Any")
+    for guid, vals in cfg.get("NVRAM", {}).get("Add", {}).items():
+        if not isinstance(vals, dict):
+            continue
+        if "csr-active-config" in vals:
+            want = (0x803).to_bytes(4, "little")
+            if vals["csr-active-config"] != want:
+                vals["csr-active-config"] = want; changed.append("csr=0x803")
+        if "boot-args" in vals:
+            args = vals["boot-args"]
+            for need in ("amfi_get_out_of_my_way=1", "amfi_force_policy=8"):
+                if need not in args:
+                    args = (args + " " + need).strip()
+                    changed.append(need)
+            vals["boot-args"] = args
+    if changed:
+        with open(cfg_path, "wb") as fh:
+            plistlib.dump(cfg, fh)
+        print("installer ESP config fixup: " + ", ".join(changed))
+
+
 def build_esp_tree(args, tmp):
     """Return dir containing EFI/. From --esp verbatim, else assembled from
     the OpenCore release zip + explicit config + optional VirtualSMC/HfsPlus.
@@ -140,6 +181,7 @@ def build_esp_tree(args, tmp):
             raise SystemExit(f"--esp {esp} has no EFI/OC/OpenCore.efi")
         tree = tmp / "esp"
         shutil.copytree(esp, tree)
+        fixup_esp_config(tree)
         return tree
     missing = []
     if not args.opencore_zip:
@@ -176,6 +218,7 @@ def build_esp_tree(args, tmp):
         dst = tree / "EFI" / "OC" / "Drivers" / "HfsPlus.efi"
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(Path(args.hfsplus).expanduser(), dst)
+    fixup_esp_config(tree)
     return tree
 
 
