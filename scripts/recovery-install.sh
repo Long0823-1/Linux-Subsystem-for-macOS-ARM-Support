@@ -282,10 +282,10 @@ if a.get("files") != b.get("files") or a.get("kernel_sha256") != b.get("kernel_s
 print("hao-kit prelinked set matches self-built set")
 PY
 
-# FAT32 kit volumes carry oversize files as .gg-part splits; the hao
+# FAT32 kit volumes carry oversize files as .partNNN splits; the hao
 # pipeline opens the original paths, so materialize a symlink forest of
 # hao-kit on the work volume with split files rejoined as real files.
-if find "$HAOKIT" -name '*.gg-part-*' -print -quit 2>/dev/null | grep -q .; then
+if find "$HAOKIT" -name '*.part[0-9][0-9][0-9]' -print -quit 2>/dev/null | grep -q .; then
     echo "materializing local hao-kit (symlink forest + rejoined splits)"
     "$PYBIN" - "$HAOKIT" "$WORK/hao-kit-local" <<'PYEOF'
 import os, shutil, sys
@@ -299,8 +299,8 @@ for root, dirs, files in os.walk(src):
     os.makedirs(out, exist_ok=True)
     for name in files:
         sp = os.path.join(root, name)
-        if ".gg-part-" in name:
-            orig, _, idx = name.partition(".gg-part-")
+        if len(name) > 8 and name[-8:-3] == ".part" and name[-3:].isdigit():
+            orig, idx = name[:-8], name[-3:]
             parts.setdefault(os.path.join(out, orig), []).append((int(idx), sp))
         elif rel.split(os.sep)[0] == "assembly-source" or (
             rel == "." and name in ("kit.json", "declared.json", "copy-inventory.json")
