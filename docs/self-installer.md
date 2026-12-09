@@ -72,7 +72,7 @@ scripts/fetch-inputs.py --dest ~/gg-self-installer-exp/inputs --check
 | intel_commpage_abi / IntelCommpage.kext | KDK 25G342 + Rosetta cryptex（26B131 IPSW）から Tahoe guest の Xcode でビルド可。complete-profile → commpage-kext 低レベル経路で自前 KC 対応 | 未生成 |
 | kernel_repair_efi / binding | 純 Python。kc-binder は任意 Boot KC から repairs + commpage テーブル計算可（binder-only ブート未証明） | 合成テスト合格（下記） |
 | tahoe donors / tahoe_kmutil / tahoe_kc_builder | installer + KDK から `tahoe-donors`、OS cryptex cache から kc-builder 切り出し | 未生成 |
-| hao_runtime payload | Tahoe guest でビルドし `hao-image-payload` | 未生成 |
+| hao_runtime payload | Tahoe guest でビルドし `hao-image-payload` | **生成済み**（2026-12-09、SDK 26.5 互換 patch 込み。docs/hao-runtime-payload.md） |
 | reims_vgpu_guest_set | reims-vgpu `guest/prebuilt`（set.toml + 3 kext）を hash pin。注入は `packs/gpu-reims-vgpu` | pack 実装済み・実 set 検証済み（docs/gpu-reims-vgpu.md） |
 
 ## kit 組立と Recovery 組立

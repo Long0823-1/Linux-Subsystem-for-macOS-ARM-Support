@@ -19,6 +19,8 @@ hao-patcher eb2beab7、hao-runtime d25585f。
 - **hao-runtime は Xcode 26.5 ではビルド不可**: `src/spawn_pref.c` の
   `O_CLOFORK` が macOS 27 SDK の識別子で、26.5 SDK に無い（pin commit
   f3abab48 でも同じ）。payload 生成も System root 前提で未実施。
+  （その後 O_CLOFORK 値を確定し互換 patch でビルド・payload 生成まで
+  完走。docs/hao-runtime-payload.md）
 - **shim 群は作れるが pin bytes とは変わる**（re-pin 前提）。
 
 ## 生成物と hash（hao-patcher pin との照合）
@@ -100,5 +102,7 @@ wifijoin, ssdinstall の出力 18 ファイル）は全てビルド成功、全�
 
 - sudo 後の KC リンク（members、System KC、prelinked 配置）と
   IntelCommpage / kernel repairs 生成。
-- hao-runtime payload（27 SDK か O_CLOFORK 値の確定が先）。
+- hao-runtime payload はその後生成済み（O_CLOFORK=0x08000000 確定 +
+  SDK 26.5 互換 patch。docs/hao-runtime-payload.md）。実イメージでの
+  ブート・変換実行は未検証。
 - 生成物一式での kit 組立・Recovery 組立・ブート。
