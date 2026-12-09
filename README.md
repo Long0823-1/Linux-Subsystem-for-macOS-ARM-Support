@@ -51,6 +51,12 @@ x86_64 で Golden Gate を動かします。
   現時点では Golden Gate イメージ自体を組み立てられない。
 - VM の器 (x86_64 QEMU + OpenCore) の組み立てと、リリース公開後に
   インストーラを差し込む手順・スクリプトを用意するのが現在の到達点。
+- 並行して自前インストーラ経路 ([docs/self-installer.md](docs/self-installer.md)):
+  認証なし入力 (IPSW / Tahoe installer / KDK 等) の取得・検証、kit 組立
+  (不足検出付き)、Recovery 側入口 (dry-run 既定) を実装。Tahoe の
+  インストールは不要で、組立は対象 VM の Recovery 内。自前生成物
+  (prelinked KC、IntelCommpage、hao-runtime 等) と Recovery 内
+  materialize 配線が残ブロッカー。
 
 ## 使い方 (実験)
 
@@ -60,6 +66,13 @@ x86_64 で Golden Gate を動かします。
 ```sh
 scripts/check-prereqs.sh        # 前提と hao リリース有無の確認
 scripts/assemble-vm.sh          # x86_64 VM の器を組み立てる (分離ディレクトリ)
+# 自前インストーラ経路 (docs/self-installer.md):
+scripts/fetch-inputs.py --dest ~/gg-self-installer-exp/inputs   # 入力取得+sha256検証
+scripts/build-installer-kit.py --inputs ~/gg-self-installer-exp/inputs \
+  --hao-patcher ~/workspace/repos/hao-patcher \
+  --artifacts ~/gg-self-installer-exp/artifacts \
+  --out ~/gg-self-installer-exp/kit --link                      # kit組立 (不足は明示)
+scripts/recovery-install.sh --kit ~/gg-self-installer-exp/kit   # dry-run 検証
 # hao リリース公開後:
 scripts/fetch-hao-release.sh    # hao ブートストラップ取得
 # macOS 上で hao create-installer --profile generic により USB インストーラ作成

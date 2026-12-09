@@ -45,3 +45,12 @@ Golden Gate 本体の起動はまだできていない。ブロッカーは hao-
    Recovery Terminal で `/Volumes/HAO/install`。
 3. 初回ブート、Setup Assistant、ARM 専用プログラムの変換実行を確認。
 4. LSM フロント (Manager/Window・Desktop) へ接続し、guest agent 動作を確認。
+
+## 自前インストーラ経路 (2026-12-09 追記)
+
+hao リリース待ちと並行し、[self-installer.md](self-installer.md) の経路を実装した。
+認証なし入力の取得・sha256 検証 (`scripts/fetch-inputs.py`)、kit 組立
+(`scripts/build-installer-kit.py`、不足は明示して rc=1)、Recovery 側入口
+(`scripts/recovery-install.sh`、dry-run 既定) が動作する。Arch 側実験領域は
+`~/gg-self-installer-exp` (空き 316G 確認済み)。自前生成物 (prelinked KC、
+IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が残る。
