@@ -282,6 +282,39 @@ if a.get("files") != b.get("files") or a.get("kernel_sha256") != b.get("kernel_s
 print("hao-kit prelinked set matches self-built set")
 PY
 
+# FAT32 kit volumes carry oversize files as .gg-part splits; the hao
+# pipeline opens the original paths, so materialize a symlink forest of
+# hao-kit on the work volume with split files rejoined as real files.
+if find "$HAOKIT" -name '*.gg-part-*' -print -quit 2>/dev/null | grep -q .; then
+    echo "materializing local hao-kit (symlink forest + rejoined splits)"
+    "$PYBIN" - "$HAOKIT" "$WORK/hao-kit-local" <<'PYEOF'
+import os, shutil, sys
+src, dst = sys.argv[1], sys.argv[2]
+if os.path.isdir(dst):
+    shutil.rmtree(dst)
+parts = {}
+for root, dirs, files in os.walk(src):
+    rel = os.path.relpath(root, src)
+    out = dst if rel == "." else os.path.join(dst, rel)
+    os.makedirs(out, exist_ok=True)
+    for name in files:
+        sp = os.path.join(root, name)
+        if ".gg-part-" in name:
+            orig, _, idx = name.partition(".gg-part-")
+            parts.setdefault(os.path.join(out, orig), []).append((int(idx), sp))
+        else:
+            os.symlink(sp, os.path.join(out, name))
+for orig, lst in sorted(parts.items()):
+    lst.sort()
+    print("rejoin", orig, len(lst), "parts")
+    with open(orig, "wb") as fh:
+        for _, sp in lst:
+            with open(sp, "rb") as pf:
+                shutil.copyfileobj(pf, fh, 1 << 20)
+PYEOF
+    HAOKIT="$WORK/hao-kit-local"
+fi
+
 LOCAL="$WORK/local"
 mkdir -p "$LOCAL"
 echo "== assemble: golden-assemble.sh $HAOKIT $LOCAL --disk $TARGET_DISK =="
