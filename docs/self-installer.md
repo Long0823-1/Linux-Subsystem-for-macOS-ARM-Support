@@ -375,6 +375,74 @@ libhao_async_contract.dylib: 自前 payload は units/AOT/async 無しのため
 未検証: stage-kit 完走、prelinked KC 登録と再 staging、hao-kit 回収と
 build-installer-kit.py --hao-kit での complete=True、Recovery 実走。
 
+## hao-kit staging 完走（2026-12-09、oclp_source / qemu_reference_efi 生成）
+
+残っていた 2 row を生成し、どちらも pin 完全一致だった:
+
+- oclp_source: dortania/OpenCore-Legacy-Patcher clone（Arch
+  `~/gg-self-installer-exp/oclp-upstream`）から upstream commit
+  e2107e05 の shallow clone を guest へ転送し、作業用 checkout で
+  `src/host-tools/oclp-source/oclp-source oclp-source-rebuild --upstream`
+  を実行。oclp-source.tar（140,574,720 bytes）sha256
+  ff509df01f179a2d4281372115d6e637a11fa76e2fb7cdb1c643b30f9fc91e08 =
+  pin 一致。store/artifacts/oclp-source-fd83bda09-9d111ed9/ へ配置し
+  lock.py path 検証済み。
+- qemu_reference_efi: `pipeline/unpack/qemu-reference` に
+  opencore_release / oclp_source / ocbinarydata_hfsplus（a55b5fff… pin
+  一致）/ virtualsmc_release（2e29a8aa… pin 一致）を渡して生成。
+  row hash 57e3f1c3c1dc590b514abe2fdcda7e57773c5b46dbcc6d03f0f6817e30891c98
+  = pin 一致（15 files）。
+
+stage-kit 実走（guest、HAO_DISK_FLOOR_GB=5、空き約 98GiB）:
+
+- 1 回目は overlay 計画で停止: hao-runtime recipe が split
+  （target_step が whole でない）ため宣言ファイル全件の materialize が
+  必須で、自前 payload に無い 4 件（usr/lib/hao/if、aot-list、
+  async-contract.json、libhao_async_contract.dylib）が unresolved。
+  units/async provider は上流 payload の互換データで自前生成手段が
+  無いため、作業用 checkout の patches/hao-runtime/patch.json から
+  この 4 エントリだけを外した（原本 checkout 不変、バックアップ
+  ~/gg-exp/stagekit/patch-hao-runtime.orig.json）。**この kit の
+  hao-runtime は interface units / AOT list / async provider 無しの
+  縮退構成**であり、Swift async・bridge units が要る経路は未検証。
+- 2 回目（kit-26B131-20261209-195044-fd0172）: inputs.sh（oclp
+  fd83bda09、kdk、set generic-reims 18 recipe）、build-efi
+  （qemu_reference_efi 参照）、overlays 18 recipe / 1806 files /
+  deferred 56 まで完走し Kit staged。prelinked KC は key
+  2c732d52c58804b73930ec77 で missing 警告。
+- prelinked KC 登録: staged share から prelinked_kc.lines を再計算し
+  key 一致を確認、自前 KC（incoming/prelinked、Boot f2056434… /
+  elides 0269cc4c… / System 78cbe2ee…、kernel_sha256 3c931751…）を
+  store_entry で store/cache/kc/2c732d52c58804b73930ec77 へ登録。
+- 3 回目（kit-26B131-20261209-200056-cdd55f）: 再 staging 完走、
+  hooks/01-darwin27-kernel/prelinked/ に KC 3 件 + prelinked.json
+  配置確認、missing 警告なし。
+- hao-kit 回収: guest share（72G 表示、25,404 files）を tar で Arch
+  `~/gg-self-installer-exp/hao-kit`（73G）へ転送。
+
+kit 再組立は recovery-only に絞った。recovery-install.sh --execute が
+実際に読むのは kit.json、inputs/cpython-*-x86_64-*.tar.gz、
+hao-patcher subset（patch plan）、self-built/prelinked/、hao-kit/ だけで、
+他の inputs（IPSW 25.6GB、InstallAssistant 18.4GB 等）と self-built
+（golden_gate_userspace 等）は stage-kit が消費済みで hao-kit 内に
+入っている。build-installer-kit.py に `--recovery-only` を追加
+（inputs は python_x86_64 のみ、self-built は prelinked/ のみ、
+hao-kit hooks/*/prelinked/prelinked.json 必須、kit.json に
+recovery_only: true。complete の意味は変えていない: Recovery 組立に
+必要な全ピースが揃い hash 検証済みのときだけ True）。
+
+Arch で kit4 を組立（--recovery-only --link、hao-patcher subset 元は
+kit3/hao-patcher、kit3 は残置）: **28,473 files、complete=True、
+missing=[]**（hao-kit 27,754 files / 78.39GB、inputs 1、
+self-built 4、hao-patcher 699、packs 11、scripts 4。--link のため
+実消費は hao-kit 本体とほぼ重複しない。Arch 空き約 39G）。
+kit4 に対して recovery-install.sh dry-run（Arch）も実行し、
+kit check: OK（28,473 files 全 hash 一致、complete=True）を確認した。
+
+未検証: kit4 のインストーラ像 pack（78.9GB 級で GGKIT 容量設計が要る）、
+Recovery 内 recovery-install.sh --execute 実走、実インストール、
+初回ブート・表示、hao-runtime 縮退構成（units/async 無し）の影響。
+
 ## Recovery 到達実測（2026-12-09）
 
 BaseSystem 入り像（kit-slim、2.68GB）で Tahoe Recovery 本体

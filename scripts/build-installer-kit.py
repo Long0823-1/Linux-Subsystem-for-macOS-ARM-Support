@@ -26,6 +26,19 @@ KIT_DIR layout:
 
 Without --allow-incomplete, missing self-built artifacts are an error:
 a kit that cannot assemble must not look ready.
+
+--recovery-only stages only what recovery-install.sh --execute actually
+reads in the target Recovery: inputs/cpython-*-x86_64-*.tar.gz (kit
+Python), self-built/prelinked/ (verified against the hao-kit hook copy),
+the hao-patcher subset (patch plan check), packs/, scripts/ and hao-kit/
+itself. The other inputs and self-built rows are what golden-run
+--stage-kit consumed to produce hao-kit; they are already inside it and
+recovery-install.sh never opens them, so carrying them again (kit3 was
+761 files / 107.7GB before hao-kit) only makes the kit unpackable.
+complete keeps its meaning -- every piece the Recovery assembly needs
+is present and hash-checked, hao-kit with its prelinked KC included --
+and kit.json records "recovery_only": true so the two kit shapes are
+never confused.
 """
 import argparse
 import hashlib
@@ -57,6 +70,12 @@ SELF_BUILT = [
     "hao_runtime/payload-manifest.json",
     "reims_vgpu_guest_set/set.toml",
 ]
+# What recovery-install.sh --execute reads (see its steps 1-5): the kit
+# Python tarball and the verified prelinked KC set. Everything else in
+# inputs/ and self-built/ was consumed by golden-run --stage-kit and is
+# already inside hao-kit/.
+RECOVERY_INPUTS = ["python_x86_64"]
+RECOVERY_SELF_BUILT = [rel for rel in SELF_BUILT if rel.startswith("prelinked/")]
 # hao-patcher subset the Recovery assembly needs (pure Python / recipes).
 HAO_SUBSET = [
     "pipeline/patches.py", "pipeline/prelinked_kc.py", "pipeline/materialize.py",
@@ -169,6 +188,10 @@ def main(argv=None):
     ap.add_argument("--hao-kit", default="",
                     help="hao relocatable kit dir (golden-run --stage-kit output) to stage as hao-kit/; "
                          "without it the kit cannot assemble and recovery-install.sh --execute stops rc=3")
+    ap.add_argument("--recovery-only", action="store_true",
+                    help="stage only what recovery-install.sh --execute reads (cpython tar, "
+                         "self-built/prelinked, hao-patcher subset, packs, scripts, hao-kit); "
+                         "the other inputs/self-built rows are already inside hao-kit")
     args = ap.parse_args(argv)
 
     manifest = json.loads((HERE / "self-installer" / "inputs.json").read_text())
@@ -182,6 +205,8 @@ def main(argv=None):
     staged, missing = [], []
 
     for e in manifest["inputs"]:
+        if args.recovery_only and e["name"] not in RECOVERY_INPUTS:
+            continue
         src = inputs / e["file"]
         if not src.is_file():
             missing.append(f"input {e['name']} ({e['file']}) -- run scripts/fetch-inputs.py")
@@ -196,7 +221,7 @@ def main(argv=None):
         print(f"input      {e['name']}")
 
     artifacts = Path(args.artifacts).expanduser() if args.artifacts else None
-    for rel in SELF_BUILT:
+    for rel in (RECOVERY_SELF_BUILT if args.recovery_only else SELF_BUILT):
         src = (artifacts / rel) if artifacts else None
         if src is None or not src.exists():
             missing.append(f"self-built {rel}")
@@ -227,6 +252,11 @@ def main(argv=None):
                     "py-x86_64/bin/python3.12", "hooks", "post"):
             if not (hao_kit / rel).exists():
                 missing.append(f"hao-kit {rel} (not in {hao_kit})")
+        if args.recovery_only and not list(hao_kit.glob("hooks/*/prelinked/prelinked.json")):
+            # Recovery kmutil links kernel-only; without the prelinked set
+            # in the darwin27-kernel hook the assembly cannot link the KC.
+            missing.append("hao-kit hooks/*/prelinked/prelinked.json "
+                           "(recovery-only kit needs the prelinked KC staged)")
         if (hao_kit / "kit.json").is_file():
             staged += stage_tree(hao_kit, out / "hao-kit", args.link)
             print("hao-kit staged")
@@ -254,6 +284,7 @@ def main(argv=None):
         "golden_build": manifest.get("golden_build"),
         "donor_build": manifest.get("donor_build"),
         "profile": "generic+gpu-reims-vgpu",
+        "recovery_only": bool(args.recovery_only),
         "hao_overlay": [p.relative_to(out).as_posix() for p in overlay],
         "complete": not missing,
         "missing": missing,
