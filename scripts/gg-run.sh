@@ -12,7 +12,7 @@ for d in disk0 disk1 disk2 disk3; do
   sz=$(diskutil info "$d" 2>/dev/null | awk '/Disk Size:/{print $3}')
   echo "$d size=$sz"
   case "$sz" in
-    171.8) WORKDISK="$d" ;;
+    171.8|214.7) WORKDISK="$d" ;;
     85.9) TARGET="$d" ;;
   esac
 done
