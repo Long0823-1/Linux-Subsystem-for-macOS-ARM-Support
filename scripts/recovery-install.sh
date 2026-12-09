@@ -57,6 +57,13 @@ done
 [ -n "$KIT" ] || { echo "usage: $0 --kit /Volumes/<kit> [--target-disk diskN --work DIR --execute --i-understand-this-erases-the-target]" >&2; exit 2; }
 [ -f "$KIT/kit.json" ] || { echo "no kit.json in $KIT -- not a kit volume" >&2; exit 1; }
 
+# Recovery lacks libpanel/libncurses (kit CPython links them); gg-libs
+# in the kit root carries compatible builds. Inherited by hao-kit py.
+if [ -d "$KIT/gg-libs" ]; then
+    DYLD_LIBRARY_PATH="$KIT/gg-libs${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+    export DYLD_LIBRARY_PATH
+fi
+
 echo "== environment =="
 uname -a || true
 sw_vers 2>/dev/null || echo "(not macOS: dry-run checks only)"

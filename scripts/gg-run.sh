@@ -4,6 +4,9 @@
 # boots; guessing diskN erased the installer image once). Installer
 # disk carries GGKIT and is never a candidate.
 set -u
+# Tahoe Recovery lacks libpanel/libncurses that kit CPython links;
+# gg-libs carries ncurses-5.9 builds renamed to the 5.4 install names.
+export DYLD_LIBRARY_PATH="/Volumes/GGKIT/gg-libs${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 WORKDISK=""; TARGET=""
 for d in disk0 disk1 disk2 disk3; do
   sz=$(diskutil info "$d" 2>/dev/null | awk '/Disk Size:/{print $3}')
