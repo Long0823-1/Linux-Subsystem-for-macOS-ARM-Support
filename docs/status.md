@@ -113,3 +113,5 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
 - AOTキャッシュ消費確認: hao_verboseブートでlaunchd用cache
   loaded (24753 blocks)。verbose診断ブート自体は早期停滞したため
   診断argsは除去し通常構成へ復帰。
+- target ESPは組立レシピ生成のためpack fixupは伝播しない。
+  recovery-install.sh組立後fixup (AICPM無効+DPM) を追加。
