@@ -410,3 +410,53 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   再起動後維持は未実施 (壁紙実表示が確認できるまで保留)。
 - Tahoe未変更 (codesign実行と参照のみ)。Arch空き29GB、
   GG disk backup未削除。
+
+## 2026-12-11 壁紙黒の続報4 (client assertion入口で停止、未解決)
+
+- surface供給の停止点はclient assertionの入口と特定。
+  WallpaperAgentのtakeAssertion実装 (arm64e 0x1001ae174) は
+  ログ前に早期returnが無く、`Take Assertion`ログが無い=
+  ハンドラ自体に入っていない (WA側の拒否ではない)。
+  firstSpacesはWA自身がCGManagedDisplayCopySpacesから構築可能で
+  欠けていない。assertionが無いとWallpaperSpaceが立たず
+  extension CreationRequest (呼び出し1箇所 0x1000cbe50) に
+  到達しない。image extensionが起動しないのはこのため。
+- Dock側: Wallpaper.framework importはManager.initと
+  makeFirstSpace(space:display:)のみ。呼び出しは
+  spaceBecameFirst:onDisplay:本体 (0x1000e3f94) 内の1箇所
+  (0x1000e419c) のみで、起動・初期化時には呼ばれない
+  (first space変更時のみ)。gateは2つ: display UUID parse失敗、
+  spacesSpansDisplays==trueで無言return
+  (0x1000e40e8 tbnz w0,#0)。既存patchのobjc stub
+  (spacesSpansDisplays→NO) で後者は潰れている。
+- 実測: patched Dock/WA両稼働でdisplay mode往復しても
+  `Take Assertion`/`Added Client Assertion`は出ず、画素(0,0,0)。
+  com.apple.spaces spans-displays=false明示+Dock再起動でも
+  assertion無し (設定は削除して復元済み)。Dockログに
+  `Unable to update main display for wallpaper agent.` /
+  `Missing display uuid`は無く、makeFirstSpace自体が
+  未発火か、framework内で無言returnしている。
+- 過去log: assertionを取っていたのはloginwindowのみ
+  (例 2026-12-10 23:07 PID184、display ED0F5812-…、desktop/
+  locked)。ログイン後にReleasing All Assertionsし、Dockは
+  一度もassertionを取っていない。現在のdisplay UUIDは
+  1D76E89C-…で過去と異なる。直近のTake Assertionは
+  2026-12-10 23:07が最後で、以後の起動ではloginwindowも
+  assertionを取っていない。
+- セッション: kCGSSessionSystemSafeBoot=1 (kern.safeboot=0、
+  Tahoeは0)。loginwindowのsessionOwnerForNewSessionに
+  約12.7秒かかっている。presentation/session状態が
+  framework初期assertionを止めている可能性が残る。
+- Space切替: user Spaceは1つ (ManagedSpaceID=4) のみで
+  ctrl+right/ctrl+up CGEventPostでは切替・Mission Control
+  表示とも起きない。CGSSpaceCreate type0は0、type1は
+  managedでないorphan (sid29) で切替不可。
+- 次手候補: (1) Dock初期化時にspaceBecameFirstを強制発火
+  させるpatch、(2) WAのdisplaySpacesInfoUpdateで
+  firstSpaces+mainDisplayからassertionを合成するpatch、
+  (3) helperからWallpaper.Manager.makeFirstSpaceを呼ぶ
+  (entitlement com.apple.private.wallpaperはpatched Dockにも
+  保持されていることを確認済み)。
+- patchはlaunchd overrideのみ。System配置・組立時fixup・
+  再起動後維持は未実施。Tahoe未変更 (参照のみ)。
+  Arch空き29GB、GG disk backup未削除。
