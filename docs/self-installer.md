@@ -466,3 +466,13 @@ eraseDisk するとインストーラ像自体を消す事故が起きた。
 scripts/gg-run.sh は容量で work/target を選び、GGKIT の在る
 ディスクと一致したら止まる。GGKIT ルートへ置いて Recovery
 Terminal で `sh /Volumes/GGKIT/gg-run.sh`。
+
+実インストール完走 (2026-12-10): assembly finished、RESULT rc=0、
+macOS 27.2.1。途中の修正: disk容量選択、Recoveryにpython3無し、
+libpanel/libncurses同梱 (gg-libs)、FAT分割は実コピー+再結合、
+codeid carrier build.json schema、config-reasons/kext-provenanceへ
+reims kext 3件追加。
+初回ブート: kernel起動、root mount、launchd cryptex graftまで進むが
+その後全vCPU飽和で無言 (32vCPUでも同じ)。reims-vgpu Metal pipeline
+生成は確認。縮退hao-runtime (units/AOT/async無し) による初回JIT
+thrashか否か未確定。target-assembled.qcow2が組立直後バックアップ。
