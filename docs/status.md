@@ -78,3 +78,16 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   QEMU monitorサンプリングでは全vCPU CPL=0、複数が同一カーネルRIPで
   反復。デスクトップ未到達のまま切り分け継続中。
 - Dataボリュームへの書込みは組立以降なし (diagnostics/DiagnosticReports空)。
+
+## 2026-12-10 初回ブート突破 (Language Chooser到達)
+
+- 停滞点はhao起動前、dyld ignition完了直後のカーネル内spinだった。
+  AOT注入・1vCPU・IvyBridge+std VGA・reims kext無効化・診断boot-args除去・
+  AMFI dyldポリシーパッチ無効化では解消しなかった。
+- boot19で HaoExec / AppleIntelCPUPowerManagement / 同Client を無効化した
+  ところ突破: `hao: PID 1 running translated`、デーモン起動、
+  Language Chooser表示を確認 (std VGA)。犯人は無効化群のいずれかで、
+  個別切り分けは未実施。HaoExec無効時はarm64-onlyプログラムのexec経路が
+  使えないため、恒久構成にはできない。
+- 組立内容自体は完全だった (OS cryptex内x86_64 dyld cache 9ファイル
+  期待サイズ一致、Rosetta alias、dyld ignition fix適用済み)。
