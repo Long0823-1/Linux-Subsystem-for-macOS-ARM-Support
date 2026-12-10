@@ -143,3 +143,28 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   (ロック画面壁紙は正常)、About This Mac画像未再確認、
   shader/user-template payload未配置、Safari symlink経由アイコン未確認。
   iconservicesagentのpeer拒否自体は未修正で、キャッシュ注入で回避している。
+
+## 2026-12-10 グラフィック正常化 (iconservicesagent peer拒否の真因)
+
+- 真因確定: native x86_64 IconServicesの `_ISProcessIsRoot` はBOOLをALに
+  だけ返し、EAX上位はゴミ (uid501で実測0x5000、GG/Tahoe共通)。
+  arm64側callerは `cbz w0` でゼロ拡張BOOLを前提にする。
+  hao-runtimeのnarrowret表 (`src/narrowret_gen.inc`、SDK importから生成) に
+  private framework関数の `_ISProcessIsRoot` が無いため、bridgeがEAX全体を
+  guest w0へ渡し、user agentが自分をrootと誤認してuid>500のpeerを全拒否
+  していた。Finder/Dock/System Settingsの4097・placeholder・Finder高CPUは
+  全てこれが原因。seed/cache不足ではない。
+- 恒久修正はhao-runtime側: narrowretへ `_ISProcessIsRoot` と
+  `_ISShouldSkipCacheForIcon` をkind 'B'で追加しpayload再生成。
+- 組立時workaround: `scripts/icon-cache/patch-iconservicesagent.py` で
+  両ARM sliceの `cbz w0` を `tbz w0,#0` へ変更 (2byte)。再署名とhao stubの
+  carried ARM cdhash更新 (hao-embed) が必須。
+- 実機検証 (GG、patched copyをlaunchd overrideでuser agentとして起動):
+  Peer rejected 0件、Finder CPU 195%→0%、Dockアイコン実表示
+  (Safari含む) をWindowスクショ確認。再起動後はsystem agentに戻り再発
+  するため、恒久化は組立時patchかhao payload再生成が必須。
+  user LaunchAgents plistではsystem jobを上書きできないことも確認。
+- 壁紙: Store/Index.plistのEncodedOptionValues空dataを"$null"文字列へ
+  修正しWallpaperAgent再起動しても黒のまま。presentation mode locked滞留 /
+  SkyLight共有レイヤ提示経路が残課題。About画像・Finder Utilities実表示は
+  Window前面化できず未再確認 (agent正常化で経路自体は開通)。
