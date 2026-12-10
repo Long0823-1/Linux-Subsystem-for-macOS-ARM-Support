@@ -148,3 +148,39 @@ association step. Next: compare against a working remote-context
 consumer in GG (e.g. Dock layer-20 window's own context), or
 inject into Dock and set the existing layer-20 window's layer
 contents directly.
+
+## CAContext rendering layer (2026-12-11, later)
+
+`inject/redprobe2.swift` (WA sequence + periodic mutate) is black in
+every variant, QMP screendump pixel (0,0,0) at level 1000:
+x86_64 native and arm64 translated clients, CALayerHost sublayer
+hosting a second red remote context inside the first, IOSurface
+contents (BGRA filled red), setSecure (does not stick, reads back
+0), orderAbove:0, and ad-hoc signing with private entitlements
+(skylight.desktop-effects / wallpaper / windowmanager /
+dock.spaces). commitId increments on every mutate, so client-side
+transactions are being issued; the window surface stays opaque
+black. NSWindow creation also hangs in a fresh arm64 process
+(`inject/probe2.swift` mode=nswin stops at "nswin creating"),
+same as native x86_64 and Dock-injected.
+
+WindowServer logs `com.apple.coreanimation:Render` errors
+(level E) correlating with probe runs (message text hidden by
+os_log compose failure under hao). QuartzCore x86_64 __TEXT was
+dumped from a live GG process; the likely format string is
+"rendering error %s" (TEXT+0x440b20, xrefs 0x587bb / 0xe673c /
+0x11b091), fed by an error code from a vtable call. hao-runtime's
+narrowret table (SDK imports only) contains no private
+SkyLight/CA BOOL functions, so a narrowret-style BOOL
+misjudgement inside translated WindowServer's render path
+remains the prime suspect; the exact function is not yet pinned.
+
+Working consumers in GG for comparison: Notification Center
+widget windows, loginwindow lock-screen wallpaper, and the Dock
+bar itself all render, while a fresh CAContext layer tree does
+not. Dock injection to set the existing layer-20 window's layer
+contents directly was not run this round (execution-risk check
+on the injection route; needs explicit user approval).
+Wallpaper still black; no System deployment, no assembly fixup
+wiring, reboot persistence unverified. Tahoe unchanged (build in
+/tmp only), Arch free 29GB, GG disk backup kept.

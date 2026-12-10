@@ -494,3 +494,35 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
 - patchはlaunchd overrideのみ。System配置・組立時fixup・
   再起動後維持は未実施。Tahoe未変更 (helper buildのみ)。
   Arch空き29GB、GG disk backup未削除。
+
+## 2026-12-11 壁紙CAContext描画層 続報 (未解決)
+
+- redprobe2 (WA正規順序+1秒毎mutate) は全変種黒 (QMP画素
+  0,0,0、level1000): x86_64 native / arm64翻訳、CALayerHost
+  sublayerで別remote contextの赤layerをhost、IOSurface
+  contents (BGRA赤fill)、setSecure (読戻し0で定着せず)、
+  orderAbove:0、private entitlement付きad-hoc署名
+  (skylight.desktop-effects/wallpaper/windowmanager/
+  dock.spaces)。commitIdはmutate毎に増加しclient側
+  transactionは発行されているがwindow surfaceは不透明黒。
+- NSWindow生成はfresh arm64 processでもhang
+  (probe2 mode=nswin、"nswin creating"で停止)。
+  native x86_64・Dock注入時と同じ。
+- WindowServerはprobe実行に相関して
+  com.apple.coreanimation:Render のE logを出す
+  (本文はhao下os_log compose failureで不可視)。
+  QuartzCore x86_64 __TEXTをGG実機からdumpし、候補
+  format文字列 "rendering error %s" (TEXT+0x440b20、
+  xref 0x587bb/0xe673c/0x11b091) を特定。hao-runtime
+  narrowret表 (SDK importのみ) にprivate SkyLight/CA
+  BOOL関数は無く、翻訳WindowServer描画経路の
+  narrowret型BOOL誤判定が最有力だが、関数は未特定。
+- 動作するconsumer比較: Notification Center widget窓、
+  loginwindowロック画面壁紙、Dockバー自体は描画される。
+  新規CAContext layer-treeだけが描画されない。
+- Dock注入で既存layer20窓のlayer contents直接設定は
+  今回未実施 (注入経路が実行リスク検査に触れたため、
+  ユーザ明示承認が必要)。
+- 壁紙依然黒。System配置・組立fixup・再起動維持未実施。
+  Tahoe未変更 (buildは/tmpのみ)、Arch空き29GB、
+  GG disk backup未削除。probe停止済み。
