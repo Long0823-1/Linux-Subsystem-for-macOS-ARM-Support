@@ -102,3 +102,6 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
 - 犯人切り分け完了: HaoExec再有効化では正常ブート、
   AppleIntelCPUPowerManagement+Client再有効化で停滞再現。
   恒久構成はAICPM系無効、HaoExec有効とする。
+- reims系kext再有効化+reims-vgpuデバイスでログイン・デスクトップ到達。
+  system_profilerで RX 570 / Metal 3 / 1920x1080 表示を確認。
+  Darwin 27上でのreims-vgpu表示が成立した。
