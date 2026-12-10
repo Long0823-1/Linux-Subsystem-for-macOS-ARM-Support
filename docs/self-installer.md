@@ -496,3 +496,27 @@ complete=Falseで不足を明示する。恒久修正はhao src/cache/seedsで
 3 artifact (icon/font/template) をharvest生成し、row再pin+
 icon-caches patch.json再生成のうえstage-kit再実行すること。
 現guestからはstore自体が無いためharvestできない。
+
+壁紙黒の原因分離 (2026-12-10 21:42-21:55 JST 実測、Tahoe 26.7.1 と比較):
+- 静止画 (Mac Blue.heic) を System Events で設定しても黒のまま。
+  aerial/動画経路ではなく描画経路の問題。Index.plist を退避して
+  WallpaperAgent に再生成させても同じ (再生成 Index も
+  EncodedOptionValues は空 data で、decode error は GG27 側の
+  既定形式でも出る。Tahoe の "$null" 化では直らない)。
+- CGWindowList 実測: Tahoe は Dock 所有の Wallpaper- 窓
+  (layer -2147483624、全画面) と Finder デスクトップ窓があるが、
+  GG はどちらも無い。Dock log は起動毎に
+  「Bypassing wallpaper window creation in the Dock」、
+  WallpaperAgent は「Unable to compute wallpaper to export due to
+  missing main display」。一方 CGMainDisplayID / NSScreen は
+  Tahoe と同一値で screens=1、builtin/main/active/online とも正常。
+  つまり Dock/WallpaperAgent 内部の display 認識だけが成立していない。
+- 副次的な不足: GG の system default aerial assetID は
+  4207734D-... で、Tahoe からコピーした動画 4C108785-... (Tahoe Day)
+  とは別物。aerials/manifest は空で fallback manifest 読み込みになる。
+  ただし静止画でも黒いため、これは黒壁紙の主因ではない。
+- 次手: PerUserSeed/icon caches harvest 済み kit で再 assembly し、
+  新規アカウントで Dock の wallpaper 窓生成を確認する。それでも
+  bypass する場合は hao-runtime 縮退構成 (units/AOT/async 無し) か
+  GG27 の Dock/WallpaperAgent が要求する display descriptor 条件を
+  調べる。再起動後の維持は他担当作業中のため未実施。
