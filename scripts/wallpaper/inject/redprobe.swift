@@ -66,6 +66,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
     }
 
     func show(layer: CALayer, frame: CGRect) {
+        if oi("dock", 0) == 1 { showDock(layer: layer, frame: frame); return }
         if oi("wa", 0) == 1 { showWA(layer: layer, frame: frame); return }
         let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
         log("skylight dlopen: \(sky != nil)")
@@ -300,6 +301,64 @@ final class Delegate: NSObject, NSApplicationDelegate {
             log("direct SLSOrderWindow rc=\(sym("SLSOrderWindow", Order.self)(cid, wid, 1, 0))")
         }
         log("ctx contextId=\(ctx.value(forKey: "contextId") ?? "?") level=\(ctx.value(forKey: "level") ?? "?") displayId=\(ctx.value(forKey: "displayId") ?? "?") valid=\(ctx.value(forKey: "valid") ?? "?")")
+    }
+
+    func showDock(layer: CALayer, frame: CGRect) {
+        let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
+        func sym<T>(_ n: String, _ t: T.Type) -> T { unsafeBitCast(dlsym(sky, n)!, to: t) }
+        typealias NewWin = @convention(c) (Int32, Int32, Float, Float,
+            UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, Int32,
+            UnsafePointer<UInt32>, UInt32, UnsafeMutablePointer<Int32>,
+            UnsafeMutableRawPointer) -> Int32
+        typealias NewRegion = @convention(c) (UnsafePointer<CGRect>, UnsafeMutablePointer<UnsafeMutableRawPointer?>) -> Int32
+        typealias SetLevel = @convention(c) (Int32, Int32, Int32) -> Int32
+        typealias SetProp = @convention(c) (Int32, Int32, UnsafeRawPointer, UnsafeRawPointer) -> Int32
+        typealias Order = @convention(c) (Int32, Int32, Int32, Int32) -> Int32
+
+        let cid = sym("CGSMainConnectionID", (@convention(c) () -> Int32).self)()
+        let ctxClass = NSClassFromString("CAContext") as! NSObject.Type
+        typealias CtxFn = @convention(c) (AnyClass, Selector, Int32, AnyObject?) -> Unmanaged<NSObject>
+        let sel = NSSelectorFromString("contextWithCGSConnection:options:")
+        let imp = ctxClass.method(for: sel)!
+        let ctx = unsafeBitCast(imp, to: CtxFn.self)(ctxClass, sel, cid, nil).takeUnretainedValue()
+        self.ctx = ctx
+        log("dock cid=\(cid) ctx=\(ctx)")
+
+        var shape: UnsafeMutableRawPointer? = nil
+        var rect = frame
+        _ = sym("CGSNewRegionWithRect", NewRegion.self)(&rect, &shape)
+        var opaque: UnsafeMutableRawPointer? = nil
+        var nanRect = CGRect(x: CGFloat.nan, y: CGFloat.nan, width: CGFloat.nan, height: CGFloat.nan)
+        _ = sym("CGSNewRegionWithRect", NewRegion.self)(&nanRect, &opaque)
+
+        var tags: [UInt32] = [0x00019400, 0x80040040]
+        if oi("mask", 1) == 1 { tags = [tags[0] | 0x80000000, tags[1] | 0x10080000] }
+        if let t = opt["tags"] { tags = t.split(separator: ",").map { UInt32($0, radix: 16) ?? 0 } }
+        var outWid: Int32 = 0
+        let rc = tags.withUnsafeBufferPointer { buf in
+            sym("SLSNewWindowWithOpaqueShapeAndContext", NewWin.self)(
+                cid, 5, 0, 0, shape, opaque, 0, buf.baseAddress!, 64, &outWid,
+                Unmanaged.passUnretained(ctx).toOpaque())
+        }
+        log("dock rc=\(rc) outWid=\(outWid) tags=\(tags.map { String($0, radix: 16) })")
+        let wid = outWid
+        self.wid = wid
+        guard wid != 0 else { return }
+        log("setLevel rc=\(sym("CGSSetWindowLevel", SetLevel.self)(cid, wid, Int32(oi("level", 1000))))")
+        let key = "CaptureOnlyEventRegion" as NSString
+        let val = NSNumber(value: true)
+        log("setProp rc=\(sym("CGSSetWindowProperty", SetProp.self)(cid, wid, Unmanaged.passUnretained(key).toOpaque(), Unmanaged.passUnretained(val).toOpaque()))")
+        CATransaction.begin()
+        ctx.perform(NSSelectorFromString("setLayer:"), with: layer)
+        layer.anchorPoint = .zero
+        layer.bounds = CGRect(x: 0, y: 0, width: frame.width, height: frame.height)
+        let cs = CGDisplayCopyColorSpace(CGMainDisplayID())
+        ctx.perform(NSSelectorFromString("setColorSpace:"), with: cs)
+        CATransaction.commit()
+        log("dock hosting committed")
+        if oi("order", 1) == 1 {
+            log("CGSOrderWindow rc=\(sym("CGSOrderWindow", Order.self)(cid, wid, 1, 0))")
+        }
     }
 }
 

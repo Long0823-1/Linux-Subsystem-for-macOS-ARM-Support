@@ -80,3 +80,18 @@ misjudgement in the Dock/WallpaperAgent/WindowServer hosting path
 (as with iconservicesagent) or a missing display association on the
 context (displayId reads 0). Not yet wired into assembly fixup or
 deployed to the System volume.
+
+Dock-side analysis adds: Dock itself never receives a CALayerHost and
+never creates a wallpaper window ("Bypassing wallpaper window
+creation in the Dock"); `spaceBecameFirst:onDisplay:` only calls
+`Wallpaper.Manager.makeFirstSpace`, so assertion-to-hosting lives
+inside Wallpaper.framework (client side, in Dock's process) or
+WallpaperAgent. Dock's generic WALayerKitWindow sequence (context
+with CGS connection before window creation, tags OR mask
+0x1000800000800000, CGSSetWindowLevel, CaptureOnlyEventRegion=YES,
+CATransaction setLayer→setColorSpace→commit, order in superclass)
+was also reproduced (`redprobe dock=1`, with/without order, level
+20/1000, mask on/off): still black. No narrowret candidate exists
+in Dock's wallpaper path (all BOOL checks are tbz/tbnz bit0 or
+masked); next analysis target is Wallpaper.framework's
+Manager.makeFirstSpace internals.
