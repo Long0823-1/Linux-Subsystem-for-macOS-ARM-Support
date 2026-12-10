@@ -91,3 +91,8 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   使えないため、恒久構成にはできない。
 - 組立内容自体は完全だった (OS cryptex内x86_64 dyld cache 9ファイル
   期待サイズ一致、Rosetta alias、dyld ignition fix適用済み)。
+- Setup Assistant完走 (アカウント作成、Apple IDスキップ等)、最終処理で
+  灰画面停滞のためVM終了。再ブート (boot20) でログイン画面到達、
+  ログインしてデスクトップ表示を確認。初回ブート完了。
+- 残課題: 犯人kext切り分け (HaoExec/AICPM系)、reims-vgpu表示、
+  arm64-onlyソフト実行、AOT消費確認、恒久config反映。
