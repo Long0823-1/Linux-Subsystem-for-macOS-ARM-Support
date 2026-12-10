@@ -109,3 +109,4 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   ネットワークも正常。
 - AMFI dyldポリシーパッチ再有効化でも正常ブート。
   上流generic構成からの恒久差分はAICPM系無効のみ。
+- DummyPowerManagement=trueでも正常ブート。pack fixupへ追加。

@@ -182,6 +182,10 @@ def fixup_esp_config(tree):
             if entry.get("Enabled"):
                 entry["Enabled"] = False
                 changed.append(bundle + " disabled")
+    emulate = cfg.setdefault("Kernel", {}).setdefault("Emulate", {})
+    if emulate.get("DummyPowerManagement") is not True:
+        emulate["DummyPowerManagement"] = True
+        changed.append("DummyPowerManagement=true")
     if changed:
         with open(cfg_path, "wb") as fh:
             plistlib.dump(cfg, fh)
