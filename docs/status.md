@@ -296,3 +296,44 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   (5世代ローテーションで消える)。
 - Arch空き29GB (97%使用)。GG disk backup約43GB
   (disk.qcow2.bak-20261210-graphics) の削除/移動はユーザ判断待ち。
+
+## 2026-12-11 壁紙黒の続報 (firstSpaces供給元実測、未解決)
+
+- Store Index.plist削除+再起動でも解消しない。再構築Storeは
+  aerials既定、display mode往復+Mac Blue設定で
+  `missing resolved first space on main display` 再現、壁紙画素(0,0,0)。
+  この再起動で黒画面停滞が再発し、log退避→QMP quit→
+  `lsm runtime start GoldenGate` (LD_LIBRARY_PATHに
+  ~/LSM/LSM-Runtime/deps/usr/lib必須) で復旧、自動ログイン確認。
+- Space UUID注入 (C1707C6D-…、com.apple.spaces 4箇所) は再起動後
+  WindowServerに採用される (CGSCopyManagedDisplaySpaces uuid一致、
+  CGSSpaceCopyNameも同UUID) がexportは依然missing first space。
+  com.apple.spaces削除後の再生成ではuuid空文字に戻る。フルスクリーン
+  Spaceのuuidは正常生成される (type=4) ため、初期Spaceのuuid生成/
+  seed側の問題と、export解決側の問題は別。
+- Dock側供給元を特定: Wallpaper.Manager.makeFirstSpace(space:display:)
+  の呼び出しはDockの `spaceBecameFirst:onDisplay:` のみで、先頭Space
+  変化時に呼ばれる。冒頭で `spacesSpansDisplays` が真なら無条件return。
+  handleDisplayReconfigでも同gateで `Delayed updating desktop picture
+  after display reconfig` logが出ており、GGではspacesSpansDisplays=真。
+  com.apple.spaces spans-displays=false明示+Dock再起動でも変化なし
+  (検証後key削除し既定へ復旧)。単一displayでは真が設計通りか、
+  CGSConnection経由のBOOL取得が翻訳実行で壊れているかは未確定。
+  gateはtbnz w0,#0でbit0のみ見るため、narrowret型の上位garbageでは
+  説明できない (AL自体が1)。
+- makeFirstSpace失敗時のlog `Unable to update main display for
+  wallpaper agent.` は2時間logに無し。呼ばれていないか成功している。
+- SystemSafeBoot=1: Dock/WallpaperAgent binary内にSafeBoot文字列なし。
+  直接gateではない。kern.safeboot=0との不一致自体はnarrowret系の
+  症状の可能性が残るが、壁紙経路への因果は確認できず。
+- フルスクリーンSpace作成→解除後もmode往復+壁紙設定でmissing再現。
+  Mission ControlはF3/ctrl+upで開かず、新規user Space作成は未検証。
+- 次手: (1) Wallpaper framework (dyld cache内) の
+  SpaceName.kCGSWorkspaceFirstUserSpaceIdentifier値と
+  DisplaySpacesInfo.firstSpaces構築をcache抽出で読む。
+  (2) spacesSpansDisplaysの真偽を正常系 (単一display) と比較する。
+  (3) 駄目ならWallpaperAgent export fallback patch
+  (missing first space時にSystemDefault/allDisplays choiceでexport)
+  をiconservicesagent方式 (両ARM slice patch+再署名+stub cdhash再束縛+
+  bless) で試し、組立時fixupへ自動化する。
+- Tahoe未変更。Arch空き29GB、GG disk backup未削除。
