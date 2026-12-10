@@ -565,3 +565,39 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   synthetic testで配線確認。実kit再生成・実再組立は未検証。Data AOTは再起動後に957件再生成され現セッションで壁紙維持を確認したが、再生成AOTでの次回再起動とSystem AOT再生成は未検証。
 - Dock注入で既存layer20窓contentsを直接設定する経路は未実施のまま。
   今回の解決に不要。Tahoeは参照/buildのみで未変更。GG disk backup未削除。
+
+## 2026-12-11 AOT再起動維持・rootless・縮退影響・fresh容量
+
+- 再生成Data AOT（957件）での次回再起動を確認。自動ログイン後、
+  壁紙画素 (10,50)=(177,152,135)、(1800,900)=(36,49,49)、
+  Finder Utilities/Dockアイコン実表示を維持。
+- System AOT再生成: System volumeをRW mountし、再生成Data AOT
+  957件（3.6GB、sample cmp一致）を `usr/lib/hao/aot` へ配置、
+  `bless --bootefi --create-snapshot` 後再起動。起動snapshotで
+  System/Dataとも957件、壁紙・アイコン維持を確認。
+- rootless（隔離lsmd、Wayland、agent 0.3.30、権限3件granted）:
+  apps-sync 67件・アイコン67件。Finder Utilities/Settings/
+  Calculator/TextEdit窓が実フレーム提示（presented_total 210）。
+  Calculatorクリック入力で85表示、TextEdit文字入力
+  （GG-ROOTLESS-OK）、フォーカス切替、TextEdit resize
+  603x505→700x560、Finder窓close、クリップボード双方向
+  （guest→host / host→guest）を確認。
+  例外: macOS 27 CalculatorはAX close button/traffic lightが無く
+  close actionで閉じない。TextEdit前面時はCalculatorへの
+  focus/moveも効かなかった（AX挙動、原因未特定）。
+  Safari/Notes/Music/Previewはプロセス起動するが約2分待っても
+  窓が出なかった（初回セットアップか縮退影響か未確定）。
+- hao-runtime縮退（units/async無し）影響: `usr/lib/hao` に
+  if/aot-list/async-contract.json/libhao_async_contract.dylib
+  不在を確認。sharingdがSIGILL crash loop（consecutiveCrashCount 10、
+  faultはlibhao heap_guest_block/prepare_arg_inのbridge引数
+  marshalling）。units不在との因果は未証明。AirDrop/Handoff系は
+  この状態では使えない見込み。
+- fresh install通し再検証は容量不足で未実施。Arch空き21GB。
+  既存installer-full.img 82GB（旧kit入り）は再利用候補だが、
+  新規targetは約43〜52GB、work約8.4GBが必要で、kit再生成には
+  さらに約82GBのinstaller像が要る。GG disk backup（41GB）削除でも
+  target+workでほぼ上限、kit再生成は不可能。backup削除は
+  ユーザ判断待ち。div3旧target群（43+43+41+41GB）も削除候補だが
+  未承認のため削除していない。
+- Tahoe未変更。隔離lsmdは停止し、GG表示設定はdesktopへ復元。
