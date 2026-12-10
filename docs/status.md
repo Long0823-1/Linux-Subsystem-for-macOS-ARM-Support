@@ -376,3 +376,37 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   patchは組立時fixup未組込み、System配置未実施 (overrideのみ、
   再起動でSystem版に戻る)。synthetic test 4件pass。
 - Tahoe未変更 (参照・コピーのみ)。Arch空き29GB、backup未削除。
+
+## 2026-12-11 壁紙黒の続報3 (coordinator rebuild + Files形式、未解決)
+
+- coordinator `No rebuild needed - state is unchanged` の条件を特定:
+  WallpaperAgent内のContentSettings等価関数 (arm64e 0x10012f984 /
+  arm64 0x10011f6ac) の呼び出し元は8箇所すべてrebuild判定。
+  初期stateと供給stateが等価 (display/space未解決) なためrebuildが
+  一度も起きない。等価関数を常時falseへstub化するpatchを
+  scripts/wallpaper/fixup-wallpaperagent.pyへ追加 (両ARM slice、
+  pacibsp保持+mov w0,#0;ret)。synthetic test 5件pass。
+- 実機overrideで確認: 従来のWallpaperAgent.patchedはexport
+  missing main display側siteが未patchだった (gate残存2/patched 0)。
+  原本から全site (export両site+rebuild) をpatchし直し、
+  missing/rebuild/transformation logが消えた。ただし壁紙画素は
+  (0,0,0)のまま。
+- `Failed transformation of image choice` の原因を特定:
+  ChoiceDescriptor.files ([URL]) が空。osascript set pictureでは
+  Configuration (url.relative) のみ書かれFiles=[]のままになる。
+  Filesの正しい形式は文字列でなく
+  `[{relative: "file:///Users/gg/Pictures/mac-blue.heic"}]`。
+  この形式で全choiceへ投入+EncodedOptionValues "$null"化すると
+  agentに保持され、storeは perDisplaySpace のimage choiceとして
+  初期化され、transformation logも消えた。それでも壁紙黒。
+- 現在の残り: Dock layer20全画面窓 (alpha=1、memory 2432) は
+  空surface、WallpaperAgentは窓を持たない。store/coordinator/
+  exportのlogは正常化したが、描画surface供給
+  (DisplaySpacesInfo.firstSpaces / client assertion / extension
+  rendering) が未解明。ctrl+rightのCGEventPostではSpace切替せず
+  (Current Space ManagedSpaceID=4のまま)、spaceBecameFirst経路は
+  未発火の可能性が残る。
+- patchはlaunchd overrideのみ。System配置・組立時fixup自動化・
+  再起動後維持は未実施 (壁紙実表示が確認できるまで保留)。
+- Tahoe未変更 (codesign実行と参照のみ)。Arch空き29GB、
+  GG disk backup未削除。

@@ -31,18 +31,28 @@ class PatchSites(unittest.TestCase):
 
     def test_wallpaperagent(self):
         mod = load("fixup-wallpaperagent")
-        mo = b"\x00" * 64 + mod.SITES[0][0] + b"\x00" * 64 + mod.SITES[1][0]
-        out, already = mod.patch_arm(mo)
-        self.assertFalse(already)
-        self.assertIn(mod.SITES[0][1], out)
-        self.assertIn(mod.SITES[1][1], out)
-        out2, already2 = mod.patch_arm(out)
-        self.assertTrue(already2)
-        self.assertEqual(out, out2)
+        for rebuild in mod.REBUILD_SITES:
+            mo = (b"\x00" * 64 + mod.SITES[0][0] + b"\x00" * 64 +
+                  mod.SITES[1][0] + b"\x00" * 64 + rebuild[0])
+            out, already = mod.patch_arm(mo)
+            self.assertFalse(already)
+            self.assertIn(mod.SITES[0][1], out)
+            self.assertIn(mod.SITES[1][1], out)
+            self.assertIn(rebuild[1], out)
+            out2, already2 = mod.patch_arm(out)
+            self.assertTrue(already2)
+            self.assertEqual(out, out2)
 
     def test_wallpaperagent_refuses_duplicate(self):
         mod = load("fixup-wallpaperagent")
-        mo = mod.SITES[0][0] + mod.SITES[0][0] + mod.SITES[1][0]
+        mo = (mod.SITES[0][0] + mod.SITES[0][0] + mod.SITES[1][0] +
+              mod.REBUILD_SITES[0][0])
+        with self.assertRaises(Exception):
+            mod.patch_arm(mo)
+
+    def test_wallpaperagent_refuses_missing_rebuild(self):
+        mod = load("fixup-wallpaperagent")
+        mo = mod.SITES[0][0] + mod.SITES[1][0]
         with self.assertRaises(Exception):
             mod.patch_arm(mo)
 
