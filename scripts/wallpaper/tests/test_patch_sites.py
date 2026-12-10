@@ -15,11 +15,30 @@ def load(name):
 class PatchSites(unittest.TestCase):
     def test_dock_slice0(self):
         mod = load("fixup-dock")
-        mo = b"\x00" * 64 + mod.SITES[0][0] + b"\x00" * 64 + mod.SITES[1][0]
+        # gate + stub0 + cave0 + hook0
+        idx = (0, 1, 3, 5)
+        mo = b"\x00" * 64
+        for i in idx:
+            mo += mod.SITES[i][0] + b"\x00" * 64
         out, already = mod.patch_arm(mo)
         self.assertFalse(already)
-        self.assertIn(mod.SITES[0][1], out)
-        self.assertIn(mod.SITES[1][1], out)
+        for i in idx:
+            self.assertIn(mod.SITES[i][1], out)
+        out2, already2 = mod.patch_arm(out)
+        self.assertTrue(already2)
+        self.assertEqual(out, out2)
+
+    def test_dock_slice1(self):
+        mod = load("fixup-dock")
+        # gate + stub1 + cave1 + hook1
+        idx = (0, 2, 4, 6)
+        mo = b"\x00" * 64
+        for i in idx:
+            mo += mod.SITES[i][0] + b"\x00" * 64
+        out, already = mod.patch_arm(mo)
+        self.assertFalse(already)
+        for i in idx:
+            self.assertIn(mod.SITES[i][1], out)
         out2, already2 = mod.patch_arm(out)
         self.assertTrue(already2)
         self.assertEqual(out, out2)
