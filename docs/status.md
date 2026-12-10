@@ -115,3 +115,5 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   診断argsは除去し通常構成へ復帰。
 - target ESPは組立レシピ生成のためpack fixupは伝播しない。
   recovery-install.sh組立後fixup (AICPM無効+DPM) を追加。
+- ArchデスクトップWindow表示 (gtk) でログイン・デスクトップ到達。
+  8/12GiB+他VM同時実行ではdyld mapped地点で停滞、16GiB単独で正常。
