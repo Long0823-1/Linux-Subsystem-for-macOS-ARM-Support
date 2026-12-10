@@ -270,11 +270,23 @@ def main(argv=None):
     else:
         missing.append("packs/gpu-reims-vgpu")
 
-    for name in ("recovery-install.sh", "fetch-inputs.py", "pack-installer-image.py"):
+    for name in ("recovery-install.sh", "fetch-inputs.py", "pack-installer-image.py", "gg-run.sh"):
         src = HERE / name
         if src.is_file():
             stage_file(src, out / "scripts" / name)
             staged.append(out / "scripts" / name)
+    if (HERE / "gg-run.sh").is_file():
+        stage_file(HERE / "gg-run.sh", out / "gg-run.sh")
+        staged.append(out / "gg-run.sh")
+    # gg-libs: ncurses/panel dylibs kit CPython needs in Recovery
+    # (built from ncurses-5.9, renamed to 5.4 install names; see
+    # docs/self-installer.md). Staged when present next to the kit inputs.
+    gg_libs = REPO / "packs" / "gg-libs"
+    if gg_libs.is_dir():
+        staged += stage_tree(gg_libs, out / "gg-libs")
+        print("gg-libs staged")
+    else:
+        missing.append("packs/gg-libs (libpanel.5.4/libncurses.5.4 for Recovery CPython)")
     stage_file(HERE / "self-installer" / "inputs.json", out / "scripts" / "inputs.json")
     staged.append(out / "scripts" / "inputs.json")
 
