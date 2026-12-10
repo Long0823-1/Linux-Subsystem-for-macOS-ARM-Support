@@ -114,6 +114,55 @@ NARROWRET_SYMBOLS = (
     '__CGXIsHDREnabled', '__CGXIsHDRSupported', '__CGXMachineSupportsLowPowerVideo',
     '__LSIsActivationTokenValidForTarget',
 )
+NARROWRET_REQUIRED = ("_ISProcessIsRoot", "_ISShouldSkipCacheForIcon",
+                      *NARROWRET_SYMBOLS)
+
+# Optional cache recipes (hao-kit post/ + optional.json "skipped").
+# These used to gate completeness: on 2026-12-10 their absence coincided
+# with blank Finder/Dock icons and a black desktop. That was later
+# root-caused to narrowret BOOL misjudgement, not the missing caches:
+# with the narrowret libhao, patched Dock/WallpaperAgent and the
+# entitled wphelper, the current Golden Gate desktop keeps wallpaper
+# and icons across reboots with no harvested caches at all
+# (docs/status.md, 2026-12-11). The cache gate is therefore advisory:
+# skipped cache recipes are recorded explicitly in kit.json
+# ("optional_cache") and printed, but they no longer decide
+# "complete" -- narrowret/embed/wphelper/prelinked and the other
+# checks still do. A skipped recipe that is NOT one of these cache
+# recipes, or an unreadable optional.json, still gates: we cannot
+# claim a skip we do not understand is harmless.
+OPTIONAL_CACHE_RECIPES = (
+    "golden-gate-user-seed", "golden-gate-user-template",
+    "golden-gate-font-registry", "golden-gate-icon-caches",
+)
+OPTIONAL_CACHE_TOKENS = ("user-seed", "user-template",
+                         "font-registry", "icon-caches")
+OPTIONAL_CACHE_REASON = (
+    "optional cache recipes skipped, advisory only: the current "
+    "Golden Gate desktop keeps wallpaper and Finder/Dock icons "
+    "without harvested user-seed/user-template/font-registry/"
+    "icon-caches once the narrowret libhao, patched "
+    "Dock/WallpaperAgent and entitled wphelper are in place "
+    "(verified across reboots 2026-12-11; see docs/status.md). "
+    "complete is decided by the narrowret/embed/wphelper/prelinked "
+    "and other gates, not by these caches.")
+
+
+def is_optional_cache_recipe(name):
+    return any(tok in str(name) for tok in OPTIONAL_CACHE_TOKENS)
+
+
+def check_libhao_narrowret(path, label, missing):
+    """Append a missing entry per narrowret symbol absent from path."""
+    blob = path.read_bytes()
+    for sym in NARROWRET_REQUIRED:
+        if sym.encode() not in blob:
+            missing.append(
+                f"{label} narrowret {sym} "
+                "(regenerate payload with "
+                "patches/hao-runtime-narrowret-iconservices.patch + "
+                "patches/hao-runtime-narrowret-rendering.patch)")
+
 
 def sha256(path):
     h = hashlib.sha256()
@@ -234,6 +283,16 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
 
     staged, missing = [], []
+    optional_cache = {
+        "gate": "advisory (recorded, not part of complete)",
+        "reason": OPTIONAL_CACHE_REASON,
+        "hao_kit_given": bool(args.hao_kit),
+        "post_recipes_present": [],
+        "post_recipes_absent": [],
+        "optional_json_skipped": None,
+        "skipped": [],
+    }
+    libhao_checked = []
 
     for e in manifest["inputs"]:
         if args.recovery_only and e["name"] not in RECOVERY_INPUTS:
@@ -269,15 +328,14 @@ def main(argv=None):
     if artifacts:
         libhao = artifacts / "hao_runtime/root/usr/lib/hao/libhao.dylib"
         if libhao.exists():
-            blob = libhao.read_bytes()
-            for sym in ("_ISProcessIsRoot", "_ISShouldSkipCacheForIcon",
-                        *NARROWRET_SYMBOLS):
-                if sym.encode() not in blob:
-                    missing.append(
-                        f"hao_runtime libhao narrowret {sym} "
-                        "(regenerate payload with "
-                        "patches/hao-runtime-narrowret-iconservices.patch + "
-                        "patches/hao-runtime-narrowret-rendering.patch)")
+            libhao_checked.append(str(libhao))
+            check_libhao_narrowret(libhao, "hao_runtime libhao", missing)
+    # The artifacts copy alone is not enough: in --recovery-only mode
+    # artifacts carries only prelinked/, so an absent artifacts libhao
+    # used to let the narrowret gate pass silently. The hao-kit check
+    # below inspects every libhao.dylib copy inside hao-kit itself
+    # (hooks/post/overlay copies) and gates when none is found, so a
+    # kit cannot be complete with narrowret unverified.
 
     overlay = []
     if args.hao_patcher:
@@ -307,26 +365,55 @@ def main(argv=None):
             # in the darwin27-kernel hook the assembly cannot link the KC.
             missing.append("hao-kit hooks/*/prelinked/prelinked.json "
                            "(recovery-only kit needs the prelinked KC staged)")
-        # Optional cache recipes must not skip silently: without
-        # user-seed/user-template/font-registry/icon-caches the installed
-        # desktop has no PerUserSeed, no icon store.index and blank
-        # Finder/Dock icons (measured 2026-12-10). Their inputs are
-        # harvested artifacts (hao src/cache/seeds); a kit missing them
-        # is incomplete, not ready.
-        for recipe in ("golden-gate-user-seed", "golden-gate-user-template",
-                       "golden-gate-font-registry", "golden-gate-icon-caches"):
-            if not list(hao_kit.glob(f"post/*{recipe}*")):
-                missing.append(f"hao-kit post/*{recipe}* "
-                               "(optional cache recipe skipped; harvest its "
-                               "artifact with hao src/cache/seeds and re-stage)")
+        # Optional cache recipes: advisory, never silent. Absent post/
+        # recipes and cache entries in optional.json "skipped" are
+        # recorded in kit.json optional_cache with the reason (see
+        # OPTIONAL_CACHE_REASON) and printed, but do not gate
+        # completeness -- the cache-less desktop is verified working
+        # (docs/status.md 2026-12-11). Unknown skipped recipes and an
+        # unreadable optional.json still gate.
+        for recipe in OPTIONAL_CACHE_RECIPES:
+            if list(hao_kit.glob(f"post/*{recipe}*")):
+                optional_cache["post_recipes_present"].append(recipe)
+            else:
+                optional_cache["post_recipes_absent"].append(recipe)
+                optional_cache["skipped"].append(recipe)
         optional = hao_kit / "optional.json"
         if optional.is_file():
             try:
                 skipped = json.loads(optional.read_text()).get("skipped", [])
+                if not isinstance(skipped, list):
+                    raise ValueError("optional.json skipped is not a list")
             except (OSError, ValueError):
-                skipped = ["<unreadable optional.json>"]
-            for name in skipped:
-                missing.append(f"hao-kit optional recipe skipped: {name}")
+                optional_cache["optional_json_skipped"] = "<unreadable>"
+                missing.append("hao-kit optional.json unreadable "
+                               "(cannot tell which recipes were skipped)")
+            else:
+                optional_cache["optional_json_skipped"] = skipped
+                for name in skipped:
+                    if is_optional_cache_recipe(name):
+                        if name not in optional_cache["skipped"]:
+                            optional_cache["skipped"].append(name)
+                    else:
+                        missing.append(
+                            f"hao-kit optional recipe skipped: {name} "
+                            "(not an optional cache recipe; unknown skips "
+                            "still gate completeness)")
+        # Narrowret gate on the hao-kit payload itself: every
+        # libhao.dylib copy in the kit (hooks/post/overlay) must carry
+        # the entries, and at least one copy must exist. This closes
+        # the --recovery-only bypass where artifacts/ has no libhao.
+        hao_libhaos = sorted(hao_kit.rglob("libhao.dylib")) \
+            if hao_kit.is_dir() else []
+        if not hao_libhaos:
+            missing.append(
+                "hao-kit libhao.dylib (none found under hao-kit; "
+                "narrowret entries unverified -- regenerate the hao "
+                "payload with both narrowret patches and re-stage)")
+        for libhao in hao_libhaos:
+            rel = libhao.relative_to(hao_kit).as_posix()
+            libhao_checked.append(f"hao-kit/{rel}")
+            check_libhao_narrowret(libhao, f"hao-kit {rel}", missing)
         if (hao_kit / "kit.json").is_file():
             staged += stage_tree(hao_kit, out / "hao-kit", args.link)
             print("hao-kit staged")
@@ -433,6 +520,8 @@ def main(argv=None):
         "hao_overlay": [p.relative_to(out).as_posix() for p in overlay],
         "complete": not missing,
         "missing": missing,
+        "optional_cache": optional_cache,
+        "libhao_narrowret_checked": libhao_checked,
         "files": [
             {"path": p.relative_to(out).as_posix(), "size": p.stat().st_size, "sha256": sha256(p)}
             for p in sorted(staged)
@@ -440,6 +529,11 @@ def main(argv=None):
     }
     (out / "kit.json").write_text(json.dumps(kit, indent=1, sort_keys=True) + "\n")
     print(f"kit {out}: {len(staged)} files, complete={kit['complete']}")
+    for name in optional_cache["skipped"]:
+        print(f"  CACHE SKIPPED (advisory, recorded in kit.json "
+              f"optional_cache) {name}")
+    if optional_cache["skipped"]:
+        print(f"  cache skip reason: {OPTIONAL_CACHE_REASON}")
     for m in missing:
         print(f"  MISSING {m}")
     if missing and not args.allow_incomplete:

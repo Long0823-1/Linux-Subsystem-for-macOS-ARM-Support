@@ -115,8 +115,20 @@ class KitTest(unittest.TestCase):
             self.assertIn("NOT READY", r.stdout)
 
 
+GOOD_LIBHAO = b"\0".join(
+    s.encode() for s in kit.NARROWRET_REQUIRED) + b"\0"
+FULL_EMBED = [
+    {"path": "System/Library/CoreServices/iconservicesagent"},
+    {"path": "System/Library/CoreServices/Dock.app/Contents/MacOS/Dock"},
+    {"path": "System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent"}]
+CACHE_RECIPES = ("golden-gate-user-seed", "golden-gate-user-template",
+                 "golden-gate-font-registry", "golden-gate-icon-caches")
+
+
 class IconFixupGateTest(unittest.TestCase):
-    def build(self, tmp, manifest_entries):
+    def build(self, tmp, manifest_entries, cache_recipes=CACHE_RECIPES,
+              optional_json=None, libhao_blobs=(GOOD_LIBHAO,),
+              extra_args=()):
         inputs = Path(tmp) / "inputs"; inputs.mkdir()
         hk = Path(tmp) / "hao-kit"
         (hk / "assembly-source").mkdir(parents=True)
@@ -125,9 +137,15 @@ class IconFixupGateTest(unittest.TestCase):
          / "embed").mkdir(parents=True)
         (hk / "hooks" / "01-darwin27-kernel" / "prelinked").mkdir(parents=True)
         (hk / "post").mkdir()
-        for recipe in ("golden-gate-user-seed", "golden-gate-user-template",
-                       "golden-gate-font-registry", "golden-gate-icon-caches"):
+        for recipe in cache_recipes:
             (hk / "post" / recipe).write_text("x")
+        if optional_json is not None:
+            (hk / "optional.json").write_text(optional_json)
+        for i, blob in enumerate(libhao_blobs):
+            d = hk / "hooks" / f"0{i}-hao-runtime" / "inputs" / "hao_runtime" \
+                / "root" / "usr" / "lib" / "hao"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "libhao.dylib").write_bytes(blob)
         (hk / "kit.json").write_text("{}")
         (hk / "assembly-source" / "golden-assemble.sh").write_text("#!/bin/sh\n")
         (hk / "py-x86_64" / "bin" / "python3.12").write_text("x")
@@ -138,7 +156,7 @@ class IconFixupGateTest(unittest.TestCase):
             json.dumps({"files": manifest_entries}))
         out = Path(tmp) / "kit"
         kit.main(["--inputs", str(inputs), "--out", str(out),
-                  "--hao-kit", str(hk), "--allow-incomplete"])
+                  "--hao-kit", str(hk), "--allow-incomplete", *extra_args])
         return json.loads((out / "kit.json").read_text())
 
     def test_agent_embed_entry_gates_completeness(self):
@@ -160,6 +178,96 @@ class IconFixupGateTest(unittest.TestCase):
                 {"path": "System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent"}])
             self.assertFalse(any("embed manifest entry" in m
                                  for m in data["missing"]), data["missing"])
+
+
+class OptionalCacheGateTest(unittest.TestCase):
+    build = IconFixupGateTest.build
+    def test_cache_skipped_is_recorded_not_gating(self):
+        # Current hao-kit shape: no post/ cache recipes, optional.json
+        # lists all four skipped. Must not appear in missing; must be
+        # recorded in kit.json optional_cache with the reason. Other
+        # gates (inputs etc.) still decide complete.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(
+                tmp, FULL_EMBED, cache_recipes=(),
+                optional_json=json.dumps({"skipped": list(CACHE_RECIPES)}))
+            self.assertFalse(any("cache" in m or "optional" in m
+                                 for m in data["missing"]), data["missing"])
+            oc = data["optional_cache"]
+            self.assertEqual(sorted(oc["skipped"]), sorted(CACHE_RECIPES))
+            self.assertEqual(sorted(oc["post_recipes_absent"]),
+                             sorted(CACHE_RECIPES))
+            self.assertEqual(oc["post_recipes_present"], [])
+            self.assertEqual(sorted(oc["optional_json_skipped"]),
+                             sorted(CACHE_RECIPES))
+            self.assertIn("docs/status.md", oc["reason"])
+            self.assertIn("advisory", oc["gate"])
+            # complete is still decided by the other gates
+            self.assertFalse(data["complete"])
+            self.assertTrue(data["missing"])
+
+    def test_cache_present_records_no_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(tmp, FULL_EMBED,
+                              optional_json=json.dumps({"skipped": []}))
+            self.assertEqual(data["optional_cache"]["skipped"], [])
+            self.assertEqual(
+                sorted(data["optional_cache"]["post_recipes_present"]),
+                sorted(CACHE_RECIPES))
+
+    def test_unknown_skipped_recipe_still_gates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(
+                tmp, FULL_EMBED, cache_recipes=(),
+                optional_json=json.dumps(
+                    {"skipped": ["golden-gate-icon-caches",
+                                 "some-other-recipe"]}))
+            self.assertTrue(any("some-other-recipe" in m
+                                for m in data["missing"]), data["missing"])
+            self.assertFalse(any("icon-caches" in m
+                                 for m in data["missing"]), data["missing"])
+
+    def test_unreadable_optional_json_still_gates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(tmp, FULL_EMBED, optional_json="{not json")
+            self.assertTrue(any("optional.json unreadable" in m
+                                for m in data["missing"]), data["missing"])
+            self.assertEqual(data["optional_cache"]["optional_json_skipped"],
+                             "<unreadable>")
+
+    def test_hao_kit_libhao_narrowret_gates_without_artifacts(self):
+        # Recovery-only bypass closed: no --artifacts libhao at all,
+        # the hao-kit copy is inspected instead.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(tmp, FULL_EMBED,
+                              libhao_blobs=(b"_ISProcessIsRoot\0",),
+                              extra_args=("--recovery-only",))
+            self.assertTrue(any("hao-kit" in m and "narrowret" in m
+                                for m in data["missing"]), data["missing"])
+            self.assertTrue(data["libhao_narrowret_checked"])
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(tmp, FULL_EMBED,
+                              extra_args=("--recovery-only",))
+            self.assertFalse(any("narrowret" in m
+                                 for m in data["missing"]), data["missing"])
+            self.assertTrue(any(p.startswith("hao-kit/")
+                                for p in data["libhao_narrowret_checked"]))
+
+    def test_absent_hao_kit_libhao_gates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(tmp, FULL_EMBED, libhao_blobs=(),
+                              extra_args=("--recovery-only",))
+            self.assertTrue(any("libhao.dylib" in m and "unverified" in m
+                                for m in data["missing"]), data["missing"])
+
+    def test_every_libhao_copy_is_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(tmp, FULL_EMBED,
+                              libhao_blobs=(GOOD_LIBHAO, b"old\0"))
+            bad = [m for m in data["missing"] if "narrowret" in m]
+            self.assertTrue(bad, data["missing"])
+            self.assertTrue(all("01-hao-runtime" in m for m in bad), bad)
+            self.assertEqual(len(data["libhao_narrowret_checked"]), 2)
 
 
 class NarrowretGateTest(unittest.TestCase):

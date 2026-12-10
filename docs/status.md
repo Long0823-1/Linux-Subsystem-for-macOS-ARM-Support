@@ -747,3 +747,35 @@ sandbox 適用後に probe fault が起きる他の経路 (UNKNOWN な private
 - Tahoe 未変更。Arch 空き 21GB、削除なし。GG への変更は手動
   sharingd 起動 3 回 (いずれも SIGILL で終了、/tmp にログ) のみで、
   launchd の sharingd は従来通り spawn scheduled のまま。
+
+## 2026-12-11 optional cacheゲート緩和・narrowret検査強化
+
+- `build-installer-kit.py` の optional cache ゲート（hao-kit `post/` に
+  user-seed/user-template/font-registry/icon-caches 必須 +
+  `optional.json` skipped 不可）を緩和した。現行 hao-kit は4件とも
+  skipped で必ず落ちるが、上記「壁紙描画層 narrowret 解決」の通り
+  cache 無しでも narrowret libhao + patched Dock/WallpaperAgent +
+  entitled wphelper で壁紙・Finder/Dock アイコンが再起動を跨いで
+  維持されることを実証済みのため、ゲートは陳腐化していた。
+- 無言では通さない: skipped した cache recipe は kit.json の
+  `optional_cache`（skipped / post_recipes_present・absent /
+  optional_json_skipped / gate / reason）に明示記録し、標準出力にも
+  `CACHE SKIPPED (advisory, ...)` と理由を出す。`complete` は
+  narrowret / embed / wphelper / prelinked 等の他ゲートで決まる。
+- cache 以外の unknown な skipped recipe と、読めない
+  `optional.json` は従来通り `complete=False` にする（内容不明の
+  skip を無害とみなさない）。
+- narrowret ゲート強化: 従来は artifacts 側
+  `hao_runtime/root/usr/lib/hao/libhao.dylib` が在る場合のみ検査し、
+  `--recovery-only` では素通りした。hao-kit 内の全 `libhao.dylib`
+  コピー（hooks/post/overlay）を検査し、1件も無ければ
+  narrowret 未検証として `complete=False` にする。検査したコピーは
+  kit.json `libhao_narrowret_checked` に記録する。
+- synthetic test 追加（cache skipped 記録・非ゲート、unknown skip /
+  unreadable optional.json のゲート維持、hao-kit libhao の
+  narrowret / 不在 / 複数コピー検査）。
+  `python3 -m unittest discover -s scripts/self-installer/tests`
+  27件 OK（skipped 2件は既存）。
+- 未検証: 実 hao-kit での kit 再生成と `complete=True`、cache 無し
+  fresh install 通しでの壁紙・アイコン再現（fresh install 再検証で
+  確認する）。

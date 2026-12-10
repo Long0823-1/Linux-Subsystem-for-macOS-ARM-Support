@@ -505,6 +505,10 @@ complete=Falseで不足を明示する。恒久修正はhao src/cache/seedsで
 3 artifact (icon/font/template) をharvest生成し、row再pin+
 icon-caches patch.json再生成のうえstage-kit再実行すること。
 現guestからはstore自体が無いためharvestできない。
+（2026-12-11追記: 真因はnarrowretで、cache無しでも壁紙・アイコン
+維持を実証済みのため、このゲートは緩和済み。skippedはkit.jsonの
+optional_cacheに理由付きで記録され、completeは他ゲートで決まる。
+docs/status.md「optional cacheゲート緩和」参照。）
 
 壁紙黒の原因分離 (2026-12-10 21:42-21:55 JST 実測、Tahoe 26.7.1 と比較):
 - 静止画 (Mac Blue.heic) を System Events で設定しても黒のまま。
