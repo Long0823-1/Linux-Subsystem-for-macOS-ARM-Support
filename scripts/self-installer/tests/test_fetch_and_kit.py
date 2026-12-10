@@ -148,11 +148,51 @@ class IconFixupGateTest(unittest.TestCase):
                                 for m in data["missing"]), data["missing"])
             paths = {f["path"] for f in data["files"]}
             self.assertIn("scripts/fixup-iconservicesagent.py", paths)
+            self.assertIn("scripts/fixup-dock.py", paths)
+            self.assertIn("scripts/fixup-wallpaperagent.py", paths)
+            self.assertIn("scripts/local.wphelper.plist", paths)
+            self.assertTrue(any("wphelper.app" in m
+                                for m in data["missing"]), data["missing"])
         with tempfile.TemporaryDirectory() as tmp:
-            data = self.build(tmp, [{"path":
-                "System/Library/CoreServices/iconservicesagent"}])
-            self.assertFalse(any("iconservicesagent" in m
+            data = self.build(tmp, [
+                {"path": "System/Library/CoreServices/iconservicesagent"},
+                {"path": "System/Library/CoreServices/Dock.app/Contents/MacOS/Dock"},
+                {"path": "System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent"}])
+            self.assertFalse(any("embed manifest entry" in m
                                  for m in data["missing"]), data["missing"])
+
+
+class NarrowretGateTest(unittest.TestCase):
+    def test_rendering_symbols_and_wphelper_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs = Path(tmp) / "inputs"; inputs.mkdir()
+            artifacts = Path(tmp) / "artifacts"
+            libhao = artifacts / "hao_runtime/root/usr/lib/hao/libhao.dylib"
+            libhao.parent.mkdir(parents=True)
+            libhao.write_bytes(b"_ISProcessIsRoot\0_ISShouldSkipCacheForIcon\0")
+            helper = Path(tmp) / "wphelper.app/Contents/MacOS"
+            helper.mkdir(parents=True)
+            (helper / "wphelper").write_text("#!/bin/sh\n")
+            out = Path(tmp) / "kit"
+            kit.main(["--inputs", str(inputs), "--out", str(out),
+                      "--artifacts", str(artifacts),
+                      "--wphelper-app", str(Path(tmp) / "wphelper.app"),
+                      "--allow-incomplete"])
+            data = json.loads((out / "kit.json").read_text())
+            self.assertTrue(any("narrowret _CGRegionIsEmpty" in m
+                                for m in data["missing"]), data["missing"])
+            self.assertFalse(any("wphelper.app" in m
+                                 for m in data["missing"]), data["missing"])
+            paths = {f["path"] for f in data["files"]}
+            self.assertIn("scripts/wphelper.app/Contents/MacOS/wphelper", paths)
+
+    def test_rendering_patch_has_55_entries(self):
+        text = (REPO / "patches/hao-runtime-narrowret-rendering.patch").read_text()
+        added = [line for line in text.splitlines()
+                 if line.startswith('+    {"_')]
+        self.assertEqual(len(added), 55)
+        self.assertIn('_CGRegionIsEmpty', text)
+        self.assertIn('_CGColorSpaceIsUncalibrated', text)
 
 
 class ManifestTest(unittest.TestCase):

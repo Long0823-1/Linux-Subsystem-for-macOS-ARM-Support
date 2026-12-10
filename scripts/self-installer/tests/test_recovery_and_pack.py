@@ -31,6 +31,10 @@ def load(name, path):
 
 pack = load("pack_installer", REPO / "scripts" / "pack-installer-image.py")
 fixup = load("fixup_agent", REPO / "scripts" / "icon-cache" / "fixup-iconservicesagent.py")
+dock_fixup = load("fixup_dock", REPO / "scripts" / "wallpaper" / "fixup-dock.py")
+wallpaper_fixup = load("fixup_wallpaperagent",
+                       REPO / "scripts" / "wallpaper" / "fixup-wallpaperagent.py")
+kitbuild = load("build_kit", REPO / "scripts" / "build-installer-kit.py")
 
 
 def sha256(data):
@@ -84,6 +88,16 @@ def make_kit(tmp, with_hao_kit=True):
     (kit / "scripts").mkdir()
     shutil.copy(REPO / "scripts" / "icon-cache" / "fixup-iconservicesagent.py",
                 kit / "scripts" / "fixup-iconservicesagent.py")
+    for name in ("fixup-dock.py", "fixup-wallpaperagent.py",
+                 "local.wphelper.plist"):
+        shutil.copy(REPO / "scripts" / "wallpaper" / name,
+                    kit / "scripts" / name)
+    helper = kit / "scripts" / "wphelper.app" / "Contents" / "MacOS"
+    helper.mkdir(parents=True)
+    (helper / "wphelper").write_text("#!/bin/sh\nexit 0\n")
+    (helper / "wphelper").chmod(0o755)
+    shutil.copy(REPO / "scripts" / "wallpaper" / "wphelper-Info.plist",
+                kit / "scripts" / "wphelper.app" / "Contents" / "Info.plist")
     staged = [p for p in sorted(kit.rglob("*")) if p.is_file()]
     kit_json = {
         "format": 1, "golden_build": "26B131", "donor_build": "25G342",
@@ -128,10 +142,28 @@ class RecoveryExecuteTest(unittest.TestCase):
                      / "iconservicesagent").read_bytes()
             for _cpu, _sub, payload in fixup.fat_slices(agent)[:2]:
                 self.assertIn(fixup.TBZ, payload)
+            dock = (Path(tmp) / "work/system-rw/System/Library/CoreServices"
+                    / "Dock.app/Contents/MacOS/Dock").read_bytes()
+            self.assertIn(dock_fixup.SITES[0][1], dock)
+            wallpaper = (Path(tmp) / "work/system-rw/System/Library/CoreServices"
+                         / "WallpaperAgent.app/Contents/MacOS/WallpaperAgent").read_bytes()
+            self.assertIn(wallpaper_fixup.SITES[0][1], wallpaper)
+            self.assertIn(wallpaper_fixup.REBUILD_SITES[0][1], wallpaper)
+            data = Path(tmp) / "work/data-rw"
+            self.assertTrue((data / "Library/Application Support/LSM"
+                             / "wphelper.app/Contents/MacOS/wphelper").is_file())
+            self.assertTrue((data / "Library/LaunchAgents"
+                             / "local.wphelper.plist").is_file())
+            self.assertTrue((Path(tmp) / "work/system-rw/usr/lib/hao"
+                             / "aot.bak-narrowret-20261211/stale").is_file())
+            self.assertEqual(list((Path(tmp) / "work/system-rw/usr/lib/hao/aot").iterdir()), [])
+            self.assertTrue((data / "private/var/db/hao.bak-narrowret-20261211/stale").is_file())
+            self.assertEqual(list((data / "private/var/db/hao").iterdir()), [])
             tools = (Path(tmp) / "tools.log").read_text()
             self.assertIn("mount -o nobrowse -t apfs /dev/disk3s1", tools)
+            self.assertIn("mount -o nobrowse -t apfs /dev/disk3s2", tools)
             self.assertIn("--create-snapshot", tools)
-            self.assertIn("iconservicesagent fixup: patched agent blessed", r.stdout)
+            self.assertIn("wallpaper/icon fixups: patched binaries + helper blessed", r.stdout)
 
     def test_execute_without_hao_kit_stops_rc3_before_write(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -343,6 +375,39 @@ def synthetic_agent():
                             (fixup.CPU_X86_64, 3, stub)])
 
 
+def synthetic_binary(identifier, body0, body1):
+    arm = thin_slice(fixup.CPU_ARM64, 0, identifier, 0x4000000, body0)
+    arm64e = thin_slice(fixup.CPU_ARM64, 2, identifier, 0x4000000, body1)
+    record = fixup.slice_record(fixup.signature(arm64e))
+    stub = thin_slice(fixup.CPU_X86_64, 3, identifier,
+                      fixup.CS_ADHOC | fixup.CS_RUNTIME,
+                      section_name=b"__hao_slice", section_data=record)
+    stub = fixup.set_uuid(stub, fixup.stub_uuid(arm64e, stub))
+    dataoff = struct.unpack_from("<I", stub, 32 + 24 + 152 + 8)[0]
+    blob = cd_blob(stub, dataoff, identifier,
+                   fixup.CS_ADHOC | fixup.CS_RUNTIME, ENTS)
+    stub = stub[:dataoff] + blob
+    return fixup.fat_build([(fixup.CPU_ARM64, 0, arm),
+                            (fixup.CPU_ARM64, 2, arm64e),
+                            (fixup.CPU_X86_64, 3, stub)])
+
+
+def synthetic_dock():
+    bodies = []
+    for idx in ((0, 1, 3, 5), (0, 2, 4, 6)):
+        body = b""
+        for i in idx:
+            body += dock_fixup.SITES[i][0] + b"\0" * 64
+        bodies.append(body)
+    return synthetic_binary("com.apple.dock", bodies[0], bodies[1])
+
+
+def synthetic_wallpaperagent():
+    bodies = []
+    for rebuild in wallpaper_fixup.REBUILD_SITES:
+        bodies.append(wallpaper_fixup.SITES[0][0] + b"\0" * 64 +
+                      wallpaper_fixup.SITES[1][0] + b"\0" * 64 + rebuild[0])
+    return synthetic_binary("com.apple.wallpaper.agent", bodies[0], bodies[1])
 
 
 def write_mock_codesign(path):
@@ -399,6 +464,12 @@ def mock_env(tmp):
         plistlib.dump(cfg, fh)
     agent = tmp / "agent.bin"
     agent.write_bytes(synthetic_agent())
+    dock = tmp / "dock.bin"; dock.write_bytes(synthetic_dock())
+    wallpaper = tmp / "wallpaper.bin"; wallpaper.write_bytes(synthetic_wallpaperagent())
+    libhao = tmp / "libhao.dylib"
+    libhao.write_bytes(b"\0".join(
+        s.encode() for s in ("_ISProcessIsRoot", "_ISShouldSkipCacheForIcon",
+                             *kitbuild.NARROWRET_SYMBOLS)))
     diskutil = tools / "diskutil"
     diskutil.write_text(f"""#!/usr/bin/env python3
 import os, plistlib, sys
@@ -422,9 +493,21 @@ import os, shutil, sys
 from pathlib import Path
 open(os.environ["GG_TEST_TOOLS"], "a").write("mount " + " ".join(sys.argv[1:]) + "\\n")
 mnt = Path(sys.argv[-1])
-dest = mnt / "System/Library/CoreServices/iconservicesagent"
-dest.parent.mkdir(parents=True, exist_ok=True)
-shutil.copy(os.environ["GG_TEST_AGENT"], dest)
+if "/dev/disk3s2" in sys.argv:
+    stale = mnt / "private/var/db/hao"
+    stale.mkdir(parents=True, exist_ok=True)
+    (stale / "stale").write_text("stale")
+else:
+    for env, rel in (("GG_TEST_AGENT", "System/Library/CoreServices/iconservicesagent"),
+                     ("GG_TEST_DOCK", "System/Library/CoreServices/Dock.app/Contents/MacOS/Dock"),
+                     ("GG_TEST_WALLPAPER", "System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent"),
+                     ("GG_TEST_LIBHAO", "usr/lib/hao/libhao.dylib")):
+        dest = mnt / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(os.environ[env], dest)
+    stale = mnt / "usr/lib/hao/aot"
+    stale.mkdir(parents=True, exist_ok=True)
+    (stale / "stale").write_text("stale")
 """)
     bless = tools / "bless"
     bless.write_text("""#!/usr/bin/env python3
@@ -439,6 +522,8 @@ sys.exit(1 if os.environ.get("GG_TEST_BLESS_FAIL") else 0)
     return {"GG_DISKUTIL": str(diskutil), "GG_MOUNT": str(mount),
             "GG_BLESS": str(bless), "GG_CODESIGN": str(codesign),
             "GG_TEST_ESP": str(esp), "GG_TEST_AGENT": str(agent),
+            "GG_TEST_DOCK": str(dock), "GG_TEST_WALLPAPER": str(wallpaper),
+            "GG_TEST_LIBHAO": str(libhao),
             "GG_TEST_TOOLS": str(tmp / "tools.log")}
 
 

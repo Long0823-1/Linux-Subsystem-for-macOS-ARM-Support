@@ -38,11 +38,14 @@ func log(_ s: String) {
 }
 
 let args = CommandLine.arguments
-guard args.count >= 2, let displayUUID = UUID(uuidString: args[1]) else {
-    print("usage: wphelper <displayUUID>"); exit(2)
+var display: UUID
+if args.count >= 2, let u = UUID(uuidString: args[1]) {
+    display = u
+} else if let cf = CGDisplayCreateUUIDFromDisplayID(CGMainDisplayID()) {
+    display = UUID(uuidString: CFUUIDCreateString(nil, cf.takeRetainedValue()) as String)!
+} else {
+    print("usage: wphelper [displayUUID]"); exit(2)
 }
-
-var display = displayUUID
 
 final class Delegate: NSObject, NSApplicationDelegate {
     var window: NSWindow?
@@ -54,7 +57,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
         let handle = dlopen("/System/Library/PrivateFrameworks/Wallpaper.framework/Wallpaper", RTLD_NOW)
         log("dlopen: \(handle != nil)")
 
-        let frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let frame = CGDisplayBounds(CGMainDisplayID())
         _ = mgrMetadata(0)
         let pad = Pad()
         mgrPad = pad
@@ -80,9 +83,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
                 let layerPtr = UnsafeMutableRawPointer(bitPattern: base.load(fromByteOffset: 56, as: UInt.self))!
                 let layer = Unmanaged<CALayer>.fromOpaque(layerPtr).takeUnretainedValue()
                 log("layer: \(layer)")
-                let red = CALayer()
-                red.backgroundColor = CGColor(red: 1, green: 0, blue: 0, alpha: 1)
-                showWallpaper(layer: red, frame: frame)
+                showWallpaper(layer: layer, frame: frame)
                 try? await Task.sleep(nanoseconds: 3_600_000_000_000)
                 _ = assertion
             } catch {
@@ -136,17 +137,17 @@ func showWallpaper(layer: CALayer, frame: CGRect) {
 
     var tags: [UInt32] = [0x00019400, 0x80040040]
     var outWid: Int32 = 0
-    let wid = tags.withUnsafeBufferPointer { buf in
+    let rc = tags.withUnsafeBufferPointer { buf in
         sym("SLSNewWindowWithOpaqueShapeAndContext", NewWin.self)(
-            cid, 5, 0, 0, shape, opaque, 0, buf.baseAddress!, 2, &outWid,
+            cid, 5, 0, 0, shape, opaque, 0, buf.baseAddress!, 64, &outWid,
             Unmanaged.passUnretained(ctx).toOpaque())
     }
-    log("wid=\(wid) outWid=\(outWid)")
-    let wid = outWid != 0 ? outWid : wid
+    log("rc=\(rc) outWid=\(outWid)")
+    let wid = outWid
     let txn = sym("SLSTransactionCreate", TxnCreate.self)(cid)
     sym("SLSTransactionSetWindowResolution", TxnRes.self)(txn, wid, 1.0)
     sym("SLSTransactionOrderWindow", TxnOrder.self)(txn, wid, 1, 0)
-    sym("SLSTransactionSetWindowLevel", TxnLevel.self)(txn, wid, 1000)
+    sym("SLSTransactionSetWindowLevel", TxnLevel.self)(txn, wid, -2147483624)
     sym("SLSTransactionCommitUsingMethod", TxnCommit.self)(txn, 3)
     log("transaction committed")
     gCtx = ctx

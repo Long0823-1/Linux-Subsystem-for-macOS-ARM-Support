@@ -29,11 +29,13 @@
 #      recipes incl. hao-opencore kc-binder bind+stamp and the
 #      reims-vgpu kext set, final ESP export)
 #   6. post-assembly fixups: target ESP AICPM pair disabled +
-#      DummyPowerManagement, then iconservicesagent cbz->tbz patch on
-#      the target System volume (RW mount, re-sign, hao stub cdhash
-#      rebind, bless --create-snapshot; scripts/icon-cache/
-#      fixup-iconservicesagent.py). Either failing stops explicitly;
-#      the ESP fixup runs first so an agent failure cannot undo it.
+#      DummyPowerManagement, then iconservicesagent/Dock/WallpaperAgent
+#      patches on the target System volume (RW mount, re-sign, hao stub
+#      cdhash rebind), libhao narrowret verification, stale AOT cache
+#      invalidation, entitled wphelper.app + LaunchAgent installed on
+#      the Data volume, bless --create-snapshot. Any failure stops
+#      explicitly; the ESP fixup runs first so a later failure cannot
+#      undo it.
 # The target disk is never guessed: --target-disk diskN is required for
 # --execute, must differ from the kit/work disks, and golden-image.py's
 # DiskTarget re-checks it before erasing. If kit/hao-kit (the relocatable
@@ -168,8 +170,10 @@ cat <<'EOF'
     prelinked KC install, cryptex, snapshot, hao-opencore kc-binder
     bind/stamp, reims-vgpu kext set, final ESP)
 6. post-assembly fixups: ESP AICPM pair disabled + DummyPowerManagement;
-   target System volume RW-mounted, iconservicesagent patched
-   (cbz->tbz, re-signed, hao stub cdhash rebound), bless --create-snapshot
+   target System/Data volumes RW-mounted, iconservicesagent/Dock/
+   WallpaperAgent patched (re-signed, hao stub cdhash rebound), libhao
+   narrowret entries verified, stale AOT caches invalidated, wphelper
+   LaunchAgent installed on Data, bless --create-snapshot
 EOF
 
 if [ "$EXECUTE" -eq 0 ]; then
@@ -213,6 +217,10 @@ DISKUTIL="${GG_DISKUTIL:-diskutil}"
 BLESS="${GG_BLESS:-bless}"
 MOUNT="${GG_MOUNT:-mount}"
 ICON_FIXUP="${GG_ICON_FIXUP:-$KIT/scripts/fixup-iconservicesagent.py}"
+DOCK_FIXUP="${GG_DOCK_FIXUP:-$KIT/scripts/fixup-dock.py}"
+WALLPAPER_FIXUP="${GG_WALLPAPER_FIXUP:-$KIT/scripts/fixup-wallpaperagent.py}"
+WPHELPER_APP="${GG_WPHELPER_APP:-$KIT/scripts/wphelper.app}"
+WPHELPER_PLIST="${GG_WPHELPER_PLIST:-$KIT/scripts/local.wphelper.plist}"
 
 # Step 2: kit Python.
 PYTAR=""
@@ -333,9 +341,17 @@ fi
 # is erased: discovering a missing fixup script or codesign afterwards
 # would leave an assembled system with placeholder icons and no way to
 # patch it in this run.
-[ -f "$ICON_FIXUP" ] || {
-    echo "kit has no scripts/fixup-iconservicesagent.py; rebuild the kit" >&2
-    echo "(build-installer-kit.py stages it). Stopping before any write." >&2
+for fixup in "$ICON_FIXUP" "$DOCK_FIXUP" "$WALLPAPER_FIXUP" "$WPHELPER_PLIST"; do
+    [ -f "$fixup" ] || {
+        echo "kit is missing post-assembly fixup file: $fixup" >&2
+        echo "Rebuild the kit (build-installer-kit.py stages them)." >&2
+        echo "Stopping before any write to /dev/$TARGET_DISK." >&2
+        exit 3; }
+done
+[ -x "$WPHELPER_APP/Contents/MacOS/wphelper" ] || {
+    echo "kit has no executable scripts/wphelper.app/Contents/MacOS/wphelper" >&2
+    echo "Rebuild the kit with build-installer-kit.py --wphelper-app." >&2
+    echo "Stopping before any write to /dev/$TARGET_DISK." >&2
     exit 3; }
 for tool in "$DISKUTIL" "$BLESS" "$MOUNT" "${GG_CODESIGN:-codesign}"; do
     command -v "$tool" >/dev/null 2>&1 || {
@@ -395,68 +411,193 @@ print("target ESP fixup: " + (", ".join(changed) or "already applied"))
 PYEOF2
 "$DISKUTIL" unmount "$ESP_PART" >/dev/null
 
-# Post-assembly iconservicesagent fixup: hao's narrowret table lacks
-# _ISProcessIsRoot, so the assembled user agent rejects every peer
-# (placeholder icons) unless its ARM cbz test is patched, re-signed and
-# the hao stub's carried cdhash rebound (docs/status.md 2026-12-10/11;
-# verified by hand via Recovery RW mount + bless snapshot). The ESP
-# fixup above is already applied and is not touched here. Any failure
-# stops explicitly: the assembled system is left un-blessed by this
-# step, never silently half-patched.
-echo "== iconservicesagent fixup: patch, re-sign, stub rebind, snapshot =="
-SYS_PART=$("$DISKUTIL" apfs list -plist | "$PYBIN" -c '
+# Post-assembly System/Data fixups (verified by hand 2026-12-11):
+# iconservicesagent/Dock/WallpaperAgent are patched in place on the
+# System volume (re-sign + hao stub cdhash rebind), libhao must carry
+# the IconServices + rendering narrowret entries, AOT caches generated
+# with an older libhao bridge are moved aside (they can bake the old
+# bridge behaviour; JIT regenerates), and the entitled wphelper
+# LaunchAgent is installed on the Data volume (/Library is a firmlink
+# to Data, so it cannot live on the System volume). Any failure stops
+# explicitly with no new snapshot blessed, never silently half-patched.
+echo "== wallpaper/icon fixups: patch, narrowret check, AOT invalidate, helper, snapshot =="
+VOLS=$("$DISKUTIL" apfs list -plist | "$PYBIN" -c '
 import plistlib, sys
 target = sys.argv[1]
 d = plistlib.loads(sys.stdin.buffer.read())
-found = []
+found = {"System": [], "Data": []}
 for container in d.get("Containers", []):
     stores = [s.get("DeviceIdentifier", "") for s in container.get("PhysicalStores", [])]
     if not any(s == target or s.startswith(target + "s") for s in stores):
         continue
     for vol in container.get("Volumes", []):
-        if "System" in vol.get("Roles", []):
-            found.append(vol["DeviceIdentifier"])
-if len(found) != 1:
-    print("found %d System volumes on %s (want 1)" % (len(found), target), file=sys.stderr)
-    sys.exit(1)
-print(found[0])
+        for role in ("System", "Data"):
+            if role in vol.get("Roles", []):
+                found[role].append(vol["DeviceIdentifier"])
+for role in ("System", "Data"):
+    if len(found[role]) != 1:
+        print("found %d %s volumes on %s (want 1)" % (len(found[role]), role, target), file=sys.stderr)
+        sys.exit(1)
+    print(found[role][0])
 ' "$TARGET_DISK") || {
-    echo "cannot identify the target System volume on $TARGET_DISK;" >&2
-    echo "assembly and ESP fixup are done, iconservicesagent is NOT patched." >&2
+    echo "cannot identify the target System/Data volumes on $TARGET_DISK;" >&2
+    echo "assembly and ESP fixup are done, wallpaper/icon fixups NOT applied." >&2
     exit 1; }
+SYS_PART=$(printf '%s\n' "$VOLS" | sed -n '1p')
+DATA_PART=$(printf '%s\n' "$VOLS" | sed -n '2p')
 SYS_MNT="$WORK/system-rw"
-mkdir -p "$SYS_MNT"
-# RW mount of the System volume itself (not its boot snapshot), the
-# form hao's live patch uses: mount -o nobrowse -t apfs.
+DATA_MNT="$WORK/data-rw"
+mkdir -p "$SYS_MNT" "$DATA_MNT"
+# RW mounts of the volumes themselves (not the boot snapshot), the form
+# hao's live patch uses: mount -o nobrowse -t apfs.
 "$MOUNT" -o nobrowse -t apfs "/dev/$SYS_PART" "$SYS_MNT" || {
     echo "RW mount of System volume $SYS_PART failed;" >&2
-    echo "assembly and ESP fixup are done, iconservicesagent is NOT patched." >&2
+    echo "assembly and ESP fixup are done, wallpaper/icon fixups NOT applied." >&2
     exit 1; }
-agent_fail() {
-    echo "iconservicesagent fixup failed: $1" >&2
+"$MOUNT" -o nobrowse -t apfs "/dev/$DATA_PART" "$DATA_MNT" || {
+    echo "RW mount of Data volume $DATA_PART failed;" >&2
+    echo "assembly and ESP fixup are done, wallpaper/icon fixups NOT applied." >&2
+    "$DISKUTIL" unmount "$SYS_MNT" >/dev/null 2>&1 || true
+    exit 1; }
+fixup_fail() {
+    echo "wallpaper/icon fixup failed: $1" >&2
     echo "assembly and ESP fixup are done; no new snapshot was blessed." >&2
+    "$DISKUTIL" unmount "$DATA_MNT" >/dev/null 2>&1 || true
     "$DISKUTIL" unmount "$SYS_MNT" >/dev/null 2>&1 || true
     exit 1
 }
-AGENT="$SYS_MNT/System/Library/CoreServices/iconservicesagent"
-[ -f "$AGENT" ] || agent_fail "no $AGENT on the target System volume"
-cp "$AGENT" "$WORK/iconservicesagent.orig" || agent_fail "cannot back up the agent"
-"$PYBIN" "$ICON_FIXUP" "$WORK/iconservicesagent.orig" \
-    "$WORK/iconservicesagent.patched" || agent_fail "patch/re-sign/rebind refused (above)"
-# Write in place: same inode, mode and owner as the assembled agent.
-cat "$WORK/iconservicesagent.patched" > "$AGENT" || agent_fail "cannot write $AGENT"
-cmp -s "$WORK/iconservicesagent.patched" "$AGENT" || agent_fail "written agent differs from patched copy"
+patch_binary() {
+    # label fixup-script target backup patched
+    [ -f "$3" ] || fixup_fail "no $3 on the target System volume"
+    cp "$3" "$4" || fixup_fail "cannot back up $1"
+    "$PYBIN" "$2" "$4" "$5" || fixup_fail "$1 patch/re-sign/rebind refused (above)"
+    # Write in place: same inode, mode and owner as the assembled binary.
+    cat "$5" > "$3" || fixup_fail "cannot write $3"
+    cmp -s "$5" "$3" || fixup_fail "written $1 differs from patched copy"
+    echo "$1 fixup: patched in place"
+}
+invalidate_aot() {
+    # dir backup -- stale AOT can bake an older libhao bridge; move it
+    # aside (never delete) and leave an empty dir for JIT regeneration.
+    if [ -e "$1" ]; then
+        [ ! -e "$2" ] || fixup_fail "AOT backup already exists: $2"
+        mv "$1" "$2" || fixup_fail "cannot move stale AOT cache $1"
+    fi
+    mkdir -p "$1" || fixup_fail "cannot create empty AOT dir $1"
+}
+LIBHAO="$SYS_MNT/usr/lib/hao/libhao.dylib"
+[ -f "$LIBHAO" ] || fixup_fail "no $LIBHAO on the target System volume"
+"$PYBIN" - "$LIBHAO" <<'PYEOF3' || fixup_fail "libhao lacks narrowret entries (above); regenerate the hao payload with both narrowret patches"
+import sys
+blob = open(sys.argv[1], "rb").read()
+missing = [s for s in (
+    "_ISProcessIsRoot",
+    "_ISShouldSkipCacheForIcon",
+    "_BSEqualObjects",
+    "_CGAffineTransformIsRectilinear",
+    "_CGAffineTransformIsSingular",
+    "_CGColorCurveEqualToGammaCurve",
+    "_CGColorMatrixIsIdentity",
+    "_CGColorSpaceContainsFlexGTCInfo",
+    "_CGColorSpaceEqualToColorSpace",
+    "_CGColorSpaceEqualToColorSpaceIgnoringRange",
+    "_CGColorSpaceIsHLGBased",
+    "_CGColorSpaceIsUncalibrated",
+    "_CGFloatIsValid",
+    "_CGFunctionIsIdentity",
+    "_CGImageHasAlpha",
+    "_CGImageIsSubimage",
+    "_CGImageTextureDataSupportsTiledLayout",
+    "_CGPathIsArc",
+    "_CGPathIsEllipse",
+    "_CGPathIsEllipseWithTransform",
+    "_CGPathIsLine",
+    "_CGPathIsPrimitive",
+    "_CGPathIsRectWithTransform",
+    "_CGPathIsRegion",
+    "_CGPathIsRoundedRect",
+    "_CGPathIsRoundedRectWithTransform",
+    "_CGPathIsUnevenCornersRoundedRectWithTransform",
+    "_CGPatternIsColored",
+    "_CGPatternIsOpaque",
+    "_CGRegionContainsPoint",
+    "_CGRegionContainsRect",
+    "_CGRegionContainsRegion",
+    "_CGRegionEqualToRegion",
+    "_CGRegionIsEmpty",
+    "_CGRegionIsRect",
+    "_CGRegionIsValid",
+    "_CGSRegionIsEmpty",
+    "_CGSRegionsEqual",
+    "_CGXCurrentDisplayModeIsDeep",
+    "_CGXDisplayDeviceIsHMD",
+    "_CGXDisplayDeviceSurfaceIsReady",
+    "_CGXFullScreenAppIsRunning",
+    "_CGXIsHDREnabled",
+    "_CoreDisplay_Display_IsReady",
+    "_CoreDisplay_IsXGPresent",
+    "_IOHIDEventIsAbsolute",
+    "_IOIteratorIsValid",
+    "_IOSurfaceHasDataProperty",
+    "_IOSurfaceSupportsProtectionOptions",
+    "_WSDisplayIsCanonicalMirrorMaster",
+    "__CFMZEnabled",
+    "__CFRunLoopCurrentIsMain",
+    "__CGXIsAmbientDisplayEnabled",
+    "__CGXIsHDREnabled",
+    "__CGXIsHDRSupported",
+    "__CGXMachineSupportsLowPowerVideo",
+    "__LSIsActivationTokenValidForTarget",
+) if s.encode() not in blob]
+if missing:
+    print("libhao narrowret missing:", ", ".join(missing), file=sys.stderr)
+    sys.exit(1)
+print("libhao narrowret entries present")
+PYEOF3
+patch_binary iconservicesagent "$ICON_FIXUP" \
+    "$SYS_MNT/System/Library/CoreServices/iconservicesagent" \
+    "$WORK/iconservicesagent.orig" "$WORK/iconservicesagent.patched"
+patch_binary Dock "$DOCK_FIXUP" \
+    "$SYS_MNT/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock" \
+    "$WORK/Dock.orig" "$WORK/Dock.patched"
+patch_binary WallpaperAgent "$WALLPAPER_FIXUP" \
+    "$SYS_MNT/System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent" \
+    "$WORK/WallpaperAgent.orig" "$WORK/WallpaperAgent.patched"
+invalidate_aot "$SYS_MNT/usr/lib/hao/aot" \
+    "$SYS_MNT/usr/lib/hao/aot.bak-narrowret-20261211"
+invalidate_aot "$DATA_MNT/private/var/db/hao" \
+    "$DATA_MNT/private/var/db/hao.bak-narrowret-20261211"
+echo "stale AOT caches moved aside; empty AOT dirs left for JIT"
+HELPER_DST="$DATA_MNT/Library/Application Support/LSM/wphelper.app"
+mkdir -p "$DATA_MNT/Library/Application Support/LSM" "$DATA_MNT/Library/LaunchAgents" \
+    || fixup_fail "cannot create helper directories on the Data volume"
+rm -rf "$HELPER_DST"
+cp -R "$WPHELPER_APP" "$HELPER_DST" || fixup_fail "cannot install wphelper.app on the Data volume"
+chmod +x "$HELPER_DST/Contents/MacOS/wphelper" || fixup_fail "cannot chmod wphelper"
+cp "$WPHELPER_PLIST" "$DATA_MNT/Library/LaunchAgents/local.wphelper.plist" \
+    || fixup_fail "cannot install local.wphelper LaunchAgent"
+chmod 644 "$DATA_MNT/Library/LaunchAgents/local.wphelper.plist" \
+    || fixup_fail "cannot chmod local.wphelper LaunchAgent"
+if [ "${GG_RECOVERY_INSTALL_TEST:-}" != "1" ]; then
+    chown -R root:wheel "$HELPER_DST" \
+        || fixup_fail "cannot chown wphelper.app"
+    chown root:wheel "$DATA_MNT/Library/LaunchAgents/local.wphelper.plist" \
+        || fixup_fail "cannot chown local.wphelper LaunchAgent"
+fi
+echo "wphelper LaunchAgent installed on the Data volume"
 # Intel bless refuses snapshot options without --bootefi (golden-image.py
 # snapshot_command); the OCLP form also finds Preboot itself.
 case "$(uname -m)" in
     x86_64) "$BLESS" --folder "$SYS_MNT/System/Library/CoreServices" \
-                --bootefi --create-snapshot || agent_fail "bless --create-snapshot failed" ;;
+                --bootefi --create-snapshot || fixup_fail "bless --create-snapshot failed" ;;
     *)      "$BLESS" --mount "$SYS_MNT" --create-snapshot \
-                || agent_fail "bless --create-snapshot failed" ;;
+                || fixup_fail "bless --create-snapshot failed" ;;
 esac
+"$DISKUTIL" unmount "$DATA_MNT" >/dev/null || {
+    echo "warning: could not unmount $DATA_MNT; unmount it before rebooting" >&2; }
 "$DISKUTIL" unmount "$SYS_MNT" >/dev/null || {
     echo "warning: could not unmount $SYS_MNT; unmount it before rebooting" >&2; }
-echo "iconservicesagent fixup: patched agent blessed as the boot snapshot"
+echo "wallpaper/icon fixups: patched binaries + helper blessed as the boot snapshot"
 
 echo "assembly finished. Set the startup disk to the new System volume and reboot"
 echo "through the target disk's OpenCore ESP (golden-image.py exported it)."

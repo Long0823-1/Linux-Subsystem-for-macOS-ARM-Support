@@ -89,6 +89,32 @@ HAO_SUBSET = [
 ]
 
 
+# Private BOOL narrowret entries libhao must carry (patches/
+# hao-runtime-narrowret-iconservices.patch + -rendering.patch).  The
+# rendering set is the 55-entry candidate set verified 2026-12-11;
+# the exact single culprit has not been bisected.
+NARROWRET_SYMBOLS = (
+    '_BSEqualObjects', '_CGAffineTransformIsRectilinear', '_CGAffineTransformIsSingular',
+    '_CGColorCurveEqualToGammaCurve', '_CGColorMatrixIsIdentity', '_CGColorSpaceContainsFlexGTCInfo',
+    '_CGColorSpaceEqualToColorSpace', '_CGColorSpaceEqualToColorSpaceIgnoringRange', '_CGColorSpaceIsHLGBased',
+    '_CGColorSpaceIsUncalibrated', '_CGFloatIsValid', '_CGFunctionIsIdentity',
+    '_CGImageHasAlpha', '_CGImageIsSubimage', '_CGImageTextureDataSupportsTiledLayout',
+    '_CGPathIsArc', '_CGPathIsEllipse', '_CGPathIsEllipseWithTransform',
+    '_CGPathIsLine', '_CGPathIsPrimitive', '_CGPathIsRectWithTransform',
+    '_CGPathIsRegion', '_CGPathIsRoundedRect', '_CGPathIsRoundedRectWithTransform',
+    '_CGPathIsUnevenCornersRoundedRectWithTransform', '_CGPatternIsColored', '_CGPatternIsOpaque',
+    '_CGRegionContainsPoint', '_CGRegionContainsRect', '_CGRegionContainsRegion',
+    '_CGRegionEqualToRegion', '_CGRegionIsEmpty', '_CGRegionIsRect',
+    '_CGRegionIsValid', '_CGSRegionIsEmpty', '_CGSRegionsEqual',
+    '_CGXCurrentDisplayModeIsDeep', '_CGXDisplayDeviceIsHMD', '_CGXDisplayDeviceSurfaceIsReady',
+    '_CGXFullScreenAppIsRunning', '_CGXIsHDREnabled', '_CoreDisplay_Display_IsReady',
+    '_CoreDisplay_IsXGPresent', '_IOHIDEventIsAbsolute', '_IOIteratorIsValid',
+    '_IOSurfaceHasDataProperty', '_IOSurfaceSupportsProtectionOptions', '_WSDisplayIsCanonicalMirrorMaster',
+    '__CFMZEnabled', '__CFRunLoopCurrentIsMain', '__CGXIsAmbientDisplayEnabled',
+    '__CGXIsHDREnabled', '__CGXIsHDRSupported', '__CGXMachineSupportsLowPowerVideo',
+    '__LSIsActivationTokenValidForTarget',
+)
+
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -188,6 +214,11 @@ def main(argv=None):
     ap.add_argument("--hao-kit", default="",
                     help="hao relocatable kit dir (golden-run --stage-kit output) to stage as hao-kit/; "
                          "without it the kit cannot assemble and recovery-install.sh --execute stops rc=3")
+    ap.add_argument("--wphelper-app", default="",
+                    help="prebuilt entitled wphelper.app (scripts/wallpaper/inject/wphelper.swift; "
+                         "universal, Wallpaper.framework linked, ad-hoc signed with "
+                         "scripts/wallpaper/wphelper.entitlements) to stage for the "
+                         "post-assembly wallpaper helper LaunchAgent")
     ap.add_argument("--recovery-only", action="store_true",
                     help="stage only what recovery-install.sh --execute reads (cpython tar, "
                          "self-built/prelinked, hao-patcher subset, packs, scripts, hao-kit); "
@@ -229,21 +260,24 @@ def main(argv=None):
         staged += stage_tree(src, out / "self-built" / rel, args.link)
         print(f"self-built {rel}")
 
-    # IconServices narrowret gate: a hao_runtime payload whose libhao lacks
-    # the private BOOL entries makes the per-user iconservicesagent reject
-    # every peer (placeholder icons). Refuse to call such a kit complete;
-    # regenerate the payload with
-    # patches/hao-runtime-narrowret-iconservices.patch applied.
+    # Narrowret gate: a hao_runtime payload whose libhao lacks the
+    # private BOOL entries makes iconservicesagent reject every peer
+    # (placeholder icons) and leaves fresh CAContext layer trees black
+    # (desktop wallpaper included). Refuse to call such a kit complete;
+    # regenerate the payload with both narrowret patches applied and do
+    # not reuse AOT caches generated with an older libhao bridge.
     if artifacts:
         libhao = artifacts / "hao_runtime/root/usr/lib/hao/libhao.dylib"
         if libhao.exists():
             blob = libhao.read_bytes()
-            for sym in (b"_ISProcessIsRoot", b"_ISShouldSkipCacheForIcon"):
-                if sym not in blob:
+            for sym in ("_ISProcessIsRoot", "_ISShouldSkipCacheForIcon",
+                        *NARROWRET_SYMBOLS):
+                if sym.encode() not in blob:
                     missing.append(
-                        f"hao_runtime libhao narrowret {sym.decode()} "
+                        f"hao_runtime libhao narrowret {sym} "
                         "(regenerate payload with "
-                        "patches/hao-runtime-narrowret-iconservices.patch)")
+                        "patches/hao-runtime-narrowret-iconservices.patch + "
+                        "patches/hao-runtime-narrowret-rendering.patch)")
 
     overlay = []
     if args.hao_patcher:
@@ -337,8 +371,33 @@ def main(argv=None):
             staged.append(out / "scripts" / name)
         else:
             missing.append(f"scripts/icon-cache/{name}")
-    # The fixup rebinds the hao stub the assembly embeds, so the
-    # hao-kit payload must actually embed iconservicesagent: its embed
+    # Wallpaper fixups ride flat beside fixup-iconservicesagent.py (their
+    # import falls back to the sibling copy), plus the helper LaunchAgent.
+    for name in ("fixup-dock.py", "fixup-wallpaperagent.py",
+                 "local.wphelper.plist"):
+        src = HERE / "wallpaper" / name
+        if src.is_file():
+            stage_file(src, out / "scripts" / name)
+            staged.append(out / "scripts" / name)
+        else:
+            missing.append(f"scripts/wallpaper/{name}")
+    # The entitled wallpaper helper is a prebuilt universal app; Recovery
+    # cannot build/sign it. Without it the assembled desktop has no
+    # DisplayAssertion client hosting the wallpaper layer (black desktop),
+    # so a kit without it is incomplete, never silently ready.
+    wphelper = Path(args.wphelper_app).expanduser() if args.wphelper_app else None
+    if wphelper and (wphelper / "Contents/MacOS/wphelper").is_file():
+        staged += stage_tree(wphelper, out / "scripts" / "wphelper.app")
+        print("wphelper.app staged")
+    else:
+        missing.append(
+            "wphelper.app (--wphelper-app not given or no "
+            "Contents/MacOS/wphelper; build scripts/wallpaper/inject/"
+            "wphelper.swift universal + Wallpaper.framework, sign with "
+            "scripts/wallpaper/wphelper.entitlements)")
+    # The fixups rebind the hao stubs the assembly embeds, so the
+    # hao-kit payload must actually embed iconservicesagent, Dock and
+    # WallpaperAgent: its embed
     # manifest (hooks/<hao-runtime>/inputs/hao_runtime/embed/
     # manifest.json, the payload kc-hook.sh hands hao-install.py) must
     # list it. A kit whose payload does not embed the agent would
@@ -346,21 +405,23 @@ def main(argv=None):
     if args.hao_kit:
         hao_kit = Path(args.hao_kit).expanduser()
         manifests = sorted(hao_kit.glob("hooks/*/inputs/hao_runtime/embed/manifest.json"))
-        agent = "System/Library/CoreServices/iconservicesagent"
-        listed = False
+        wanted = {
+            "System/Library/CoreServices/iconservicesagent",
+            "System/Library/CoreServices/Dock.app/Contents/MacOS/Dock",
+            "System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent",
+        }
+        listed = set()
         for embed_manifest in manifests:
             try:
                 entries = json.loads(embed_manifest.read_text()).get("files", [])
             except (OSError, ValueError):
                 entries = []
-            if any(e.get("path") == agent for e in entries if isinstance(e, dict)):
-                listed = True
-        if not listed:
+            listed |= {e.get("path") for e in entries if isinstance(e, dict)}
+        for agent in sorted(wanted - listed):
             missing.append(
-                "hao-kit embed manifest entry for iconservicesagent "
+                f"hao-kit embed manifest entry for {agent} "
                 "(hooks/*/inputs/hao_runtime/embed/manifest.json must list "
-                "System/Library/CoreServices/iconservicesagent; the "
-                "post-assembly fixup rebinds its hao stub)")
+                f"{agent}; the post-assembly fixup rebinds its hao stub)")
 
     staged = sorted(set(staged))
     kit = {

@@ -36,10 +36,12 @@ import importlib.util
 import sys
 from pathlib import Path
 
+_here = Path(__file__).resolve().parent
+_candidates = (_here / "fixup-iconservicesagent.py",
+               _here.parent / "icon-cache" / "fixup-iconservicesagent.py")
 _spec = importlib.util.spec_from_file_location(
     "fixup_iconservicesagent",
-    Path(__file__).resolve().parent.parent / "icon-cache" /
-    "fixup-iconservicesagent.py")
+    next(p for p in _candidates if p.is_file()))
 fix = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fix)
 

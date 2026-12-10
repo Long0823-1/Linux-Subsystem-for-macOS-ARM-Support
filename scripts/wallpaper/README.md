@@ -184,3 +184,53 @@ on the injection route; needs explicit user approval).
 Wallpaper still black; no System deployment, no assembly fixup
 wiring, reboot persistence unverified. Tahoe unchanged (build in
 /tmp only), Arch free 29GB, GG disk backup kept.
+
+## Resolution (2026-12-11)
+
+The rendering-layer failure was a narrowret-style BOOL misjudgement in
+translated WindowServer/QuartzCore. Native x86_64 raw-EAX probes on
+Tahoe (upper-RAX sentinel preserved) showed AL-only BOOL returns with
+nonzero upper garbage for `_CGColorSpaceEqualToColorSpace`,
+`_CGRegionIsEmpty`, `_CGSRegionIsEmpty`, `_CGRegionIsRect` and
+`_CGRegionEqualToRegion`; false from `_CGColorSpaceIsUncalibrated` and
+`_CGColorSpaceIsHLGBased` carried a nonzero pointer-like upper value.
+A translated arm64 caller testing all of w0 therefore sees false as
+true. The exact single culprit has not been bisected.
+
+`patches/hao-runtime-narrowret-rendering.patch` registers the 55-entry
+private QuartzCore/SkyLight BOOL candidate set as kind `B` (57 entries
+with the IconServices pair). Rebuilt libhao
+(sha256 `2213df489f38579478af75c273bbde86b30b810e5b8d6c7f145baefffbd63a92`)
+was deployed to the Golden Gate System volume, both System and Data
+AOT caches were moved aside and left empty (stale AOT can bake the old
+bridge behaviour), a new boot snapshot was blessed, and after reboot a
+fresh solid-colour CAContext layer rendered full-screen.
+
+Actual wallpaper still needs an assertion host: stock Dock bypasses
+wallpaper window creation and nobody hosts the DisplayAssertion layer.
+Patched Dock + patched WallpaperAgent + the entitled helper
+(`inject/wphelper.swift`: discovers the main display UUID, hosts the
+assertion CALayerHost, uses `outWid`, desktop wallpaper level) renders
+the real wallpaper. Permanent deployment is patched Dock/WallpaperAgent
+on the System volume (blessed snapshot) plus
+`/Library/Application Support/LSM/wphelper.app` and
+`/Library/LaunchAgents/local.wphelper.plist` on the Data volume
+(`/Library` is a firmlink to Data). Reboot persistence was verified by
+QMP pixels (10,50)=(177,152,135), (1800,900)=(36,49,49) with no manual
+overrides.
+
+Assembly wiring: `build-installer-kit.py` gates kit completeness on all
+narrowret entries in the payload libhao, embed-manifest entries for
+iconservicesagent/Dock/WallpaperAgent, and a prebuilt `--wphelper-app`;
+it stages the fixup scripts and LaunchAgent plist.
+`recovery-install.sh` checks those prerequisites before erasing, then
+after assembly RW-mounts System/Data, patches the three binaries,
+verifies libhao narrowret entries, moves stale AOT caches aside,
+installs the helper LaunchAgent on Data, and blesses a snapshot.
+Synthetic tests cover the wiring; a real kit regeneration/reassembly
+remains unverified. Data AOT regenerated to 957 entries after reboot
+and wallpaper persisted in that session; the next reboot on regenerated
+Data AOT and System AOT regeneration remain unverified. Build the helper
+universal with Wallpaper.framework linked (dynamic_lookup alone fails
+at dyld time) and sign it ad-hoc with `wphelper.entitlements`, using
+`wphelper-Info.plist` as Contents/Info.plist.

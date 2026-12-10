@@ -526,3 +526,42 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
 - 壁紙依然黒。System配置・組立fixup・再起動維持未実施。
   Tahoe未変更 (buildは/tmpのみ)、Arch空き29GB、
   GG disk backup未削除。probe停止済み。
+
+## 2026-12-11 壁紙描画層 narrowret 解決・実表示・再起動維持
+
+- 原因は翻訳WindowServer/QuartzCore描画経路のnarrowret型BOOL誤判定で確定。
+  Tahoe native x86_64 raw-EAX probe（上位RAX sentinel保持）で、
+  `_CGColorSpaceEqualToColorSpace`、`_CGRegionIsEmpty`、
+  `_CGSRegionIsEmpty`、`_CGRegionIsRect`、`_CGRegionEqualToRegion` が
+  ALのみでBOOLを返し上位にgarbageを残すこと、
+  `_CGColorSpaceIsUncalibrated` / `_CGColorSpaceIsHLGBased` のfalseが
+  非zeroのpointer様上位値を伴うことを実測。翻訳arm64 callerがw0全体を
+  判定するとfalseがtrueに見える。単一関数のbisectは未実施。
+- QuartzCore/SkyLight描画経路のprivate BOOL候補55件をkind `B`で登録する
+  `patches/hao-runtime-narrowret-rendering.patch` を追加（IconServices
+  2件と合わせ57件）。hao-runtime d25585f + SDK26 compat +
+  IconServices narrowretへ適用しlibhao再build。新しいlibhao sha256
+  `2213df489f38579478af75c273bbde86b30b810e5b8d6c7f145baefffbd63a92`。
+- Golden Gate System volumeへ新libhao配置、System/Data両AOT cacheを
+  backup名へ移動して空dir化（旧bridgeを焼き込んだAOT再利用回避）、
+  `bless --bootefi --create-snapshot` 後再起動。単色CAContext layer
+  （redprobe2-x86 level=1000）が全画面表示されることをQMP画素で確認。
+- 実壁紙はstock Dock/WallpaperAgentだけでは依然黒（Dockが
+  `Bypassing wallpaper window creation in the Dock` でassertion hostingを
+  しない）。patched Dock + patched WallpaperAgent + entitled helper
+  （DisplayAssertionのCALayerHostをdesktop levelでhost）で実壁紙表示。
+  helperはdisplay UUID自動取得、assertion layer hosting、`outWid`使用へ修正。
+- 恒久配置: patched Dock/WallpaperAgentをSystem volumeへ配置しsnapshot化、
+  helper appをData volume `/Library/Application Support/LSM/wphelper.app`、
+  LaunchAgentを `/Library/LaunchAgents/local.wphelper.plist` へ配置。
+  再起動後、手動override/helper起動なしで壁紙画素
+  (10,50)=(177,152,135)、(1800,900)=(36,49,49) を確認。
+- 組立時fixup自動化: `build-installer-kit.py` がnarrowret全entryと
+  Dock/WallpaperAgent/iconservicesagent embed entry、prebuilt
+  `wphelper.app` をkit completeness gateにし、fixup script/helper/plistを
+  staging。`recovery-install.sh` がerase前に前提確認し、組立後に
+  System/Data RW mount、3 binary patch、libhao narrowret検証、stale AOT
+  移動、helper LaunchAgent配置、bless snapshotまで実行する。
+  synthetic testで配線確認。実kit再生成・実再組立は未検証。Data AOTは再起動後に957件再生成され現セッションで壁紙維持を確認したが、再生成AOTでの次回再起動とSystem AOT再生成は未検証。
+- Dock注入で既存layer20窓contentsを直接設定する経路は未実施のまま。
+  今回の解決に不要。Tahoeは参照/buildのみで未変更。GG disk backup未削除。
