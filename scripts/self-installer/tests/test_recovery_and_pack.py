@@ -9,7 +9,10 @@ import hashlib
 import importlib.util
 import json
 import os
+import plistlib
 import shutil
+import struct
+import sys
 import subprocess
 import tarfile
 import tempfile
@@ -27,6 +30,7 @@ def load(name, path):
 
 
 pack = load("pack_installer", REPO / "scripts" / "pack-installer-image.py")
+fixup = load("fixup_agent", REPO / "scripts" / "icon-cache" / "fixup-iconservicesagent.py")
 
 
 def sha256(data):
@@ -77,6 +81,9 @@ def make_kit(tmp, with_hao_kit=True):
         ga.write_text("#!/bin/sh\necho \"$@\" > \"$GG_TEST_RECORD\"\n")
         (hk / "hooks" / "darwin27-kernel" / "prelinked" / "prelinked.json").write_text(
             json.dumps(manifest))
+    (kit / "scripts").mkdir()
+    shutil.copy(REPO / "scripts" / "icon-cache" / "fixup-iconservicesagent.py",
+                kit / "scripts" / "fixup-iconservicesagent.py")
     staged = [p for p in sorted(kit.rglob("*")) if p.is_file()]
     kit_json = {
         "format": 1, "golden_build": "26B131", "donor_build": "25G342",
@@ -89,9 +96,10 @@ def make_kit(tmp, with_hao_kit=True):
     return kit
 
 
-def run_recovery(kit, tmp, *extra):
+def run_recovery(kit, tmp, *extra, **env_extra):
     env = dict(os.environ, GG_RECOVERY_INSTALL_TEST="1",
-               GG_TEST_RECORD=str(Path(tmp) / "record.txt"))
+               GG_TEST_RECORD=str(Path(tmp) / "record.txt"),
+               **mock_env(tmp), **env_extra)
     return subprocess.run(
         ["sh", str(REPO / "scripts" / "recovery-install.sh"),
          "--kit", str(kit), *extra],
@@ -110,6 +118,20 @@ class RecoveryExecuteTest(unittest.TestCase):
             self.assertIn("--disk disk2 --confirm-disk disk2", record)
             self.assertIn("--no-cryptex-cache", record)
             self.assertIn("patch plan: 1 recipes", r.stdout)
+            # ESP fixup still applied, agent patched + blessed
+            with open(Path(tmp) / "esp/EFI/OC/config.plist", "rb") as fh:
+                cfg = plistlib.load(fh)
+            self.assertEqual([e["Enabled"] for e in cfg["Kernel"]["Add"]],
+                             [False, False])
+            self.assertTrue(cfg["Kernel"]["Emulate"]["DummyPowerManagement"])
+            agent = (Path(tmp) / "work/system-rw/System/Library/CoreServices"
+                     / "iconservicesagent").read_bytes()
+            for _cpu, _sub, payload in fixup.fat_slices(agent)[:2]:
+                self.assertIn(fixup.TBZ, payload)
+            tools = (Path(tmp) / "tools.log").read_text()
+            self.assertIn("mount -o nobrowse -t apfs /dev/disk3s1", tools)
+            self.assertIn("--create-snapshot", tools)
+            self.assertIn("iconservicesagent fixup: patched agent blessed", r.stdout)
 
     def test_execute_without_hao_kit_stops_rc3_before_write(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,6 +153,31 @@ class RecoveryExecuteTest(unittest.TestCase):
                              "--work", str(Path(tmp) / "work"),
                              "--execute", "--i-understand-this-erases-the-target")
             self.assertEqual(r.returncode, 2)  # partition, not whole disk
+
+    def test_missing_fixup_stops_before_assembly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = make_kit(tmp)
+            r = run_recovery(kit, tmp, "--target-disk", "disk2",
+                             "--work", str(Path(tmp) / "work"),
+                             "--execute", "--i-understand-this-erases-the-target",
+                             GG_ICON_FIXUP="/nonexistent/fixup.py")
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertIn("Stopping before any write", r.stderr)
+            self.assertFalse((Path(tmp) / "record.txt").exists())
+
+    def test_bless_failure_stops_but_keeps_esp_fixup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = make_kit(tmp)
+            r = run_recovery(kit, tmp, "--target-disk", "disk2",
+                             "--work", str(Path(tmp) / "work"),
+                             "--execute", "--i-understand-this-erases-the-target",
+                             GG_TEST_BLESS_FAIL="1")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("no new snapshot was blessed", r.stderr)
+            with open(Path(tmp) / "esp/EFI/OC/config.plist", "rb") as fh:
+                cfg = plistlib.load(fh)
+            self.assertEqual([e["Enabled"] for e in cfg["Kernel"]["Add"]],
+                             [False, False])
 
     def test_dry_run_writes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -200,3 +247,249 @@ class PackTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- synthetic iconservicesagent + mock Recovery tools -------------------
+# Thin Mach-O slices with a real-enough CodeDirectory (SHA-256, page
+# hashes, entitlements blob) for fixup-iconservicesagent.py, and a mock
+# codesign that re-signs the same way (identifier/entitlements/runtime
+# from its arguments). No macOS tools involved.
+
+ENTS = b'<?xml version="1.0"?><plist><dict/></plist>'
+
+
+def cd_blob(slice_bytes, dataoff, identifier, flags, ents, n_special=3):
+    ident = identifier.encode() + b"\0"
+    page, limit = 4096, dataoff
+    n_code = (limit + page - 1) // page
+    hash_size = 32
+    header = 88  # CodeDirectory v0x20400-ish fixed part used by the parser
+    hash_off = header + len(ident) + n_special * hash_size
+    cd_len = hash_off + n_code * hash_size
+    cd = bytearray(cd_len)
+    struct.pack_into(">IIIIII", cd, 0, 0xFADE0C02, cd_len, 0x20400, flags,
+                     hash_off, header)
+    struct.pack_into(">III", cd, 24, n_special, n_code, limit)
+    cd[36], cd[37], cd[39] = hash_size, 2, 12
+    cd[header:header + len(ident)] = ident
+    for i in range(n_code):
+        chunk = slice_bytes[i * page:min((i + 1) * page, limit)]
+        cd[hash_off + i * hash_size:hash_off + (i + 1) * hash_size] = \
+            hashlib.sha256(chunk).digest()
+    blobs = [(0, bytes(cd))]
+    if ents is not None:
+        blobs.append((5, struct.pack(">II", 0xFADE7171, 8 + len(ents)) + ents))
+    total = 12 + 8 * len(blobs) + sum(len(b) for _, b in blobs)
+    out = bytearray(struct.pack(">III", 0xFADE0CC0, total, len(blobs)))
+    off = 12 + 8 * len(blobs)
+    for kind, blob in blobs:
+        out += struct.pack(">II", kind, off)
+        off += len(blob)
+    for _kind, blob in blobs:
+        out += blob
+    return bytes(out)
+
+
+def thin_slice(cpu, sub, identifier, flags, body=b"", section_name=None,
+               section_data=b""):
+    """One signed thin slice; body lands at offset 0x400."""
+    ncmds = 3
+    sizeofcmds = 24 + 72 + 80 + 16
+    dataoff = 0x3C00
+    mo = bytearray(0x4000)
+    struct.pack_into("<IIIIIIII", mo, 0, 0xFEEDFACF, cpu, sub, 2, ncmds,
+                     sizeofcmds, 0, 0)
+    at = 32
+    struct.pack_into("<II", mo, at, 0x1B, 24)
+    mo[at + 8:at + 24] = hashlib.md5(identifier.encode() + bytes([sub])).digest()
+    at += 24
+    struct.pack_into("<II", mo, at, 0x19, 72 + 80)
+    mo[at + 8:at + 24] = b"__TEXT".ljust(16, b"\0")
+    struct.pack_into("<I", mo, at + 64, 1)
+    s = at + 72
+    mo[s:s + 16] = (section_name or b"__text").ljust(16, b"\0")
+    mo[s + 16:s + 32] = b"__TEXT".ljust(16, b"\0")
+    struct.pack_into("<Q", mo, s + 40, len(section_data))
+    struct.pack_into("<I", mo, s + 48, 0x800)
+    mo[0x800:0x800 + len(section_data)] = section_data
+    at += 72 + 80
+    struct.pack_into("<IIII", mo, at, 0x1D, 16, dataoff, 0)
+    mo[0x400:0x400 + len(body)] = body
+    blob = cd_blob(bytes(mo), dataoff, identifier, flags, ENTS)
+    struct.pack_into("<I", mo, at + 12, len(blob))
+    mo[dataoff:dataoff + len(blob)] = blob
+    return bytes(mo[:dataoff + len(blob)])
+
+
+def synthetic_agent():
+    body = fixup.CBZ + b"\0" * 8 + fixup.CMP
+    arm = thin_slice(fixup.CPU_ARM64, 0, "com.apple.iconservicesagent",
+                     0x4000000, body)          # platform binary
+    arm64e = thin_slice(fixup.CPU_ARM64, 2, "com.apple.iconservicesagent",
+                        0x4000000, body)
+    record = fixup.slice_record(fixup.signature(arm64e))
+    stub = thin_slice(fixup.CPU_X86_64, 3, "com.apple.iconservicesagent",
+                      fixup.CS_ADHOC | fixup.CS_RUNTIME,
+                      section_name=b"__hao_slice", section_data=record)
+    stub = fixup.set_uuid(stub, fixup.stub_uuid(arm64e, stub))
+    # LC_UUID is outside the signed limit? No: re-sign the stub bytes
+    # with the mock's own cd builder so page hashes stay valid.
+    dataoff = struct.unpack_from("<I", stub, 32 + 24 + 152 + 8)[0]
+    blob = cd_blob(stub, dataoff, "com.apple.iconservicesagent",
+                   fixup.CS_ADHOC | fixup.CS_RUNTIME, ENTS)
+    stub = stub[:dataoff] + blob
+    return fixup.fat_build([(fixup.CPU_ARM64, 0, arm),
+                            (fixup.CPU_ARM64, 2, arm64e),
+                            (fixup.CPU_X86_64, 3, stub)])
+
+
+
+
+def write_mock_codesign(path):
+    src = Path(__file__).read_text()
+    start = src.index("def cd_blob")
+    end = src.index("def thin_slice")
+    helper = src[start:end]
+    script = ("#!/usr/bin/env python3\nimport hashlib, struct, sys\n"
+              "from pathlib import Path\n" + helper + '''
+args = sys.argv[1:]
+if args[0] == "--verify":
+    sys.exit(0)
+ident, ents, runtime, target = None, None, False, args[-1]
+i = 0
+while i < len(args):
+    if args[i] == "-i":
+        ident = args[i + 1]; i += 2
+    elif args[i] == "--entitlements":
+        ents = Path(args[i + 1]).read_bytes(); i += 2
+    elif args[i] == "-o":
+        runtime = args[i + 1] == "runtime"; i += 2
+    else:
+        i += 1
+mo = bytearray(Path(target).read_bytes())
+ncmds, sizeofcmds = struct.unpack_from("<II", mo, 16)
+at = 32
+for _ in range(ncmds):
+    cmd, size = struct.unpack_from("<II", mo, at)
+    if cmd == 0x1D:
+        dataoff = struct.unpack_from("<I", mo, at + 8)[0]
+        flags = 0x2 | (0x10000 if runtime else 0)
+        blob = cd_blob(bytes(mo), dataoff, ident, flags, ents)
+        struct.pack_into("<I", mo, at + 12, len(blob))
+        Path(target).write_bytes(bytes(mo[:dataoff]) + blob)
+        break
+    at += size
+''')
+    path.write_text(script)
+    path.chmod(0o755)
+
+
+def mock_env(tmp):
+    """Mock diskutil/mount/bless/codesign + a prepared ESP and agent."""
+    tmp = Path(tmp)
+    tools = tmp / "mockbin"
+    tools.mkdir(exist_ok=True)
+    esp = tmp / "esp"
+    (esp / "EFI" / "OC").mkdir(parents=True, exist_ok=True)
+    cfg = {"Kernel": {"Add": [
+        {"BundlePath": "AppleIntelCPUPowerManagement.kext", "Enabled": True},
+        {"BundlePath": "AppleIntelCPUPowerManagementClient.kext", "Enabled": True}],
+        "Emulate": {}}}
+    with open(esp / "EFI" / "OC" / "config.plist", "wb") as fh:
+        plistlib.dump(cfg, fh)
+    agent = tmp / "agent.bin"
+    agent.write_bytes(synthetic_agent())
+    diskutil = tools / "diskutil"
+    diskutil.write_text(f"""#!/usr/bin/env python3
+import os, plistlib, sys
+args = sys.argv[1:]
+open(os.environ["GG_TEST_TOOLS"], "a").write("diskutil " + " ".join(args) + "\\n")
+if args[:2] == ["list", "-plist"]:
+    plistlib.dump({{"AllDisksAndPartitions": [{{"Partitions": [
+        {{"DeviceIdentifier": "disk2s1", "Content": "EFI"}},
+        {{"DeviceIdentifier": "disk2s2", "Content": "Apple_APFS"}}]}}]}}, sys.stdout.buffer)
+elif args[:2] == ["info", "-plist"]:
+    plistlib.dump({{"MountPoint": os.environ["GG_TEST_ESP"]}}, sys.stdout.buffer)
+elif args[:3] == ["apfs", "list", "-plist"]:
+    plistlib.dump({{"Containers": [{{"PhysicalStores": [{{"DeviceIdentifier": "disk2s2"}}],
+        "Volumes": [{{"DeviceIdentifier": "disk3s1", "Roles": ["System"]}},
+                    {{"DeviceIdentifier": "disk3s2", "Roles": ["Data"]}}]}}]}},
+        sys.stdout.buffer)
+""")
+    mount = tools / "mount"
+    mount.write_text("""#!/usr/bin/env python3
+import os, shutil, sys
+from pathlib import Path
+open(os.environ["GG_TEST_TOOLS"], "a").write("mount " + " ".join(sys.argv[1:]) + "\\n")
+mnt = Path(sys.argv[-1])
+dest = mnt / "System/Library/CoreServices/iconservicesagent"
+dest.parent.mkdir(parents=True, exist_ok=True)
+shutil.copy(os.environ["GG_TEST_AGENT"], dest)
+""")
+    bless = tools / "bless"
+    bless.write_text("""#!/usr/bin/env python3
+import os, sys
+open(os.environ["GG_TEST_TOOLS"], "a").write("bless " + " ".join(sys.argv[1:]) + "\\n")
+sys.exit(1 if os.environ.get("GG_TEST_BLESS_FAIL") else 0)
+""")
+    for tool in (diskutil, mount, bless):
+        tool.chmod(0o755)
+    codesign = tools / "codesign"
+    write_mock_codesign(codesign)
+    return {"GG_DISKUTIL": str(diskutil), "GG_MOUNT": str(mount),
+            "GG_BLESS": str(bless), "GG_CODESIGN": str(codesign),
+            "GG_TEST_ESP": str(esp), "GG_TEST_AGENT": str(agent),
+            "GG_TEST_TOOLS": str(tmp / "tools.log")}
+
+
+class FixupAgentTest(unittest.TestCase):
+    def run_fixup(self, tmp, data):
+        src, dst = Path(tmp) / "in", Path(tmp) / "out"
+        src.write_bytes(data)
+        codesign = Path(tmp) / "codesign"
+        write_mock_codesign(codesign)
+        r = subprocess.run([sys.executable,
+                            str(REPO / "scripts/icon-cache/fixup-iconservicesagent.py"),
+                            str(src), str(dst)],
+                           capture_output=True, text=True,
+                           env=dict(os.environ, GG_CODESIGN=str(codesign)))
+        return r, dst
+
+    def test_patch_resign_rebind_and_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, dst = self.run_fixup(tmp, synthetic_agent())
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            parts = fixup.fat_slices(dst.read_bytes())
+            for cpu, _sub, payload in parts[:2]:
+                self.assertIn(fixup.TBZ, payload)
+                self.assertNotIn(fixup.CBZ, payload)
+                sig = fixup.signature(payload)
+                self.assertEqual(sig["identifier"], "com.apple.iconservicesagent")
+                self.assertEqual(sig["entitlements"], ENTS)
+                self.assertEqual(sig["flags"], fixup.CS_ADHOC | fixup.CS_RUNTIME)
+                self.assertTrue(fixup.code_valid(payload, sig))
+            stub = parts[2][2]
+            off, _ = fixup.section(stub, *fixup.SLICE_SECTION)
+            self.assertEqual(stub[off:off + 32],
+                             fixup.slice_record(fixup.signature(parts[1][2])))
+            self.assertEqual(fixup.macho_uuid(stub),
+                             fixup.stub_uuid(parts[1][2], stub))
+            # re-run: already patched, byte-identical copy
+            r2, dst2 = self.run_fixup(tmp, dst.read_bytes())
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertIn("already patched", r2.stdout)
+            self.assertEqual(dst2.read_bytes(), dst.read_bytes())
+
+    def test_refuses_unbound_stub(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = bytearray(synthetic_agent())
+            parts = fixup.fat_slices(bytes(data))
+            stub = bytearray(parts[2][2])
+            off, _ = fixup.section(bytes(stub), *fixup.SLICE_SECTION)
+            stub[off + 12] ^= 0xFF  # carried cdhash no longer names a slice
+            broken = fixup.fat_build([parts[0], parts[1],
+                                      (fixup.CPU_X86_64, 3, bytes(stub))])
+            r, dst = self.run_fixup(tmp, broken)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("refused", r.stderr)
+            self.assertFalse(dst.exists())

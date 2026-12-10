@@ -142,6 +142,15 @@ sh /Volumes/GGKIT/scripts/recovery-install.sh --kit /Volumes/GGKIT   --target-di
    （--resume 対応。対象ディスクは明示必須・全体ディスクのみ、
    kit/work が対象ディスク上なら拒否、DiskTarget が消去前に再検査）
 
+6. 組立後 fixup: 対象 ESP の AICPM pair 無効化 +
+   DummyPowerManagement、次に対象 System ボリューム (APFS Roles で
+   特定) を RW マウントして iconservicesagent を patch
+   (cbz->tbz)・再署名・hao stub cdhash rebind し、bless
+   --create-snapshot。fixup script や codesign 等の不足は消去前に
+   rc=3、組立後の失敗は ESP fixup を保持して rc=1 で明示停止する
+   (docs/status.md 2026-12-11)。kit 組立側も fixup script 同梱と
+   embed manifest の iconservicesagent 列挙を complete の条件にした。
+
 hao-kit が kit に無い場合（現状）は不足一覧を出して**書き込み前に
 rc=3 で停止**する。kit 内の inputs / self-built は staging の入力で
 あって、それ自体は組立入力ではない。kit 組立は

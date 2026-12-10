@@ -325,14 +325,42 @@ def main(argv=None):
         missing.append("packs/gg-libs (libpanel.5.4/libncurses.5.4 for Recovery CPython)")
     stage_file(HERE / "self-installer" / "inputs.json", out / "scripts" / "inputs.json")
     staged.append(out / "scripts" / "inputs.json")
-    # iconservicesagent cbz->tbz patch for the post-assembly fixup in
-    # recovery-install.sh (narrow BOOL return; see docs/status.md).
-    patch_agent = HERE / "icon-cache" / "patch-iconservicesagent.py"
-    if patch_agent.is_file():
-        stage_file(patch_agent, out / "scripts" / "patch-iconservicesagent.py")
-        staged.append(out / "scripts" / "patch-iconservicesagent.py")
-    else:
-        missing.append("scripts/icon-cache/patch-iconservicesagent.py")
+    # iconservicesagent cbz->tbz patch + re-sign + hao stub cdhash
+    # rebind for the post-assembly fixup in recovery-install.sh (narrow
+    # BOOL return; see docs/status.md). codesign/bless/diskutil/mount
+    # are Recovery system tools, so only the scripts ride in the kit;
+    # recovery-install.sh refuses to erase without them.
+    for name in ("patch-iconservicesagent.py", "fixup-iconservicesagent.py"):
+        src = HERE / "icon-cache" / name
+        if src.is_file():
+            stage_file(src, out / "scripts" / name)
+            staged.append(out / "scripts" / name)
+        else:
+            missing.append(f"scripts/icon-cache/{name}")
+    # The fixup rebinds the hao stub the assembly embeds, so the
+    # hao-kit payload must actually embed iconservicesagent: its embed
+    # manifest (hooks/<hao-runtime>/inputs/hao_runtime/embed/
+    # manifest.json, the payload kc-hook.sh hands hao-install.py) must
+    # list it. A kit whose payload does not embed the agent would
+    # assemble a system the fixup must refuse.
+    if args.hao_kit:
+        hao_kit = Path(args.hao_kit).expanduser()
+        manifests = sorted(hao_kit.glob("hooks/*/inputs/hao_runtime/embed/manifest.json"))
+        agent = "System/Library/CoreServices/iconservicesagent"
+        listed = False
+        for embed_manifest in manifests:
+            try:
+                entries = json.loads(embed_manifest.read_text()).get("files", [])
+            except (OSError, ValueError):
+                entries = []
+            if any(e.get("path") == agent for e in entries if isinstance(e, dict)):
+                listed = True
+        if not listed:
+            missing.append(
+                "hao-kit embed manifest entry for iconservicesagent "
+                "(hooks/*/inputs/hao_runtime/embed/manifest.json must list "
+                "System/Library/CoreServices/iconservicesagent; the "
+                "post-assembly fixup rebinds its hao stub)")
 
     staged = sorted(set(staged))
     kit = {

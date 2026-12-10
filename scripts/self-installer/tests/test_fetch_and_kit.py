@@ -115,6 +115,46 @@ class KitTest(unittest.TestCase):
             self.assertIn("NOT READY", r.stdout)
 
 
+class IconFixupGateTest(unittest.TestCase):
+    def build(self, tmp, manifest_entries):
+        inputs = Path(tmp) / "inputs"; inputs.mkdir()
+        hk = Path(tmp) / "hao-kit"
+        (hk / "assembly-source").mkdir(parents=True)
+        (hk / "py-x86_64" / "bin").mkdir(parents=True)
+        (hk / "hooks" / "01-hao-runtime" / "inputs" / "hao_runtime"
+         / "embed").mkdir(parents=True)
+        (hk / "hooks" / "01-darwin27-kernel" / "prelinked").mkdir(parents=True)
+        (hk / "post").mkdir()
+        for recipe in ("golden-gate-user-seed", "golden-gate-user-template",
+                       "golden-gate-font-registry", "golden-gate-icon-caches"):
+            (hk / "post" / recipe).write_text("x")
+        (hk / "kit.json").write_text("{}")
+        (hk / "assembly-source" / "golden-assemble.sh").write_text("#!/bin/sh\n")
+        (hk / "py-x86_64" / "bin" / "python3.12").write_text("x")
+        (hk / "hooks" / "01-darwin27-kernel" / "prelinked"
+         / "prelinked.json").write_text("{}")
+        (hk / "hooks" / "01-hao-runtime" / "inputs" / "hao_runtime"
+         / "embed" / "manifest.json").write_text(
+            json.dumps({"files": manifest_entries}))
+        out = Path(tmp) / "kit"
+        kit.main(["--inputs", str(inputs), "--out", str(out),
+                  "--hao-kit", str(hk), "--allow-incomplete"])
+        return json.loads((out / "kit.json").read_text())
+
+    def test_agent_embed_entry_gates_completeness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(tmp, [{"path": "usr/bin/true"}])
+            self.assertTrue(any("iconservicesagent" in m
+                                for m in data["missing"]), data["missing"])
+            paths = {f["path"] for f in data["files"]}
+            self.assertIn("scripts/fixup-iconservicesagent.py", paths)
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(tmp, [{"path":
+                "System/Library/CoreServices/iconservicesagent"}])
+            self.assertFalse(any("iconservicesagent" in m
+                                 for m in data["missing"]), data["missing"])
+
+
 class ManifestTest(unittest.TestCase):
     def test_real_manifest_shape(self):
         data = fetch.load_manifest(REPO / "scripts" / "self-installer" / "inputs.json")

@@ -201,3 +201,44 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   0 treesだが描画は成立。user-templateはSystem/Library/User Template
   実在。どちらも追加配置不要と判断。
 - Arch空き33GB。Tahoe VM・ディスク無変更 (guest作業領域のみ使用)。
+
+## 2026-12-11 iconservicesagent patch の組立時自動組み込み
+
+- `scripts/recovery-install.sh` の post-assembly fixup に、ESP fixup
+  (AICPM 無効 + DummyPowerManagement) の後段として iconservicesagent
+  fixup を追加。対象ディスクの APFS container から Roles=System の
+  ボリュームを特定し `mount -o nobrowse -t apfs` で RW マウント、
+  `/System/Library/CoreServices/iconservicesagent` をコピーへ
+  patch (両 ARM slice cbz->tbz)・codesign 再署名・hao stub の
+  carried ARM cdhash 更新と LC_UUID 再計算・再署名して同一 inode へ
+  書き戻し、bless --create-snapshot (Intel Recovery は --bootefi 必須
+  のため OCLP 形 `--folder .../CoreServices --bootefi
+  --create-snapshot`) まで自動化した。
+- hao-embed 本体は kit に無い (stub build dir + ld が要る) ため、
+  cdhash 更新は hao-patcher の golden-gate-control-center-guards
+  (cc_guards.py) と同じ stub rebind 方式を
+  `scripts/icon-cache/fixup-iconservicesagent.py` に実装した
+  (stdlib + Recovery の /usr/bin/codesign のみ)。stub が ARM slice を
+  ちょうど1つ名指しし LC_UUID が hao-embed の規則に従うこと、各 ARM
+  slice の patch site がちょうど1つであることを満たさなければ
+  何も書かずに拒否する。再実行時は already patched を検出して無変更。
+- 失敗時は明示停止: fixup script / codesign / bless / diskutil /
+  mount の不足は対象ディスク消去前に検出して rc=3。組立後の失敗は
+  ESP fixup を保持したまま rc=1 で止め、新 snapshot は bless しない。
+- kit ゲート追加: `build-installer-kit.py` が
+  fixup-iconservicesagent.py を kit scripts へ同梱し、hao-kit の
+  embed manifest が iconservicesagent を列挙しない kit を
+  complete にしない。
+- 検証済み (合成/静的のみ): `sh -n`、python 構文、合成 Mach-O
+  (arm64+arm64e+hao stub) + mock codesign で patch/再署名/rebind/
+  冪等/拒否、mock diskutil/mount/bless で recovery --execute 全経路
+  (ESP fixup 保持、bless 失敗時停止、fixup 不足時消去前停止)、
+  kit ゲート。`python3 -m unittest discover -s
+  scripts/self-installer/tests` 18 件中 16 合格・2 skip (mtools 無し)。
+  従来 ESP fixup が合成テストを落としていた点 (diskutil 不在、
+  plistlib の seek 不可) もこの経路で修正した。
+- 未検証: 実 VM 再組立での実走 (Tahoe Recovery の実 codesign 署名、
+  実 System ボリュームの RW マウントと bless、初回ブートでの
+  アイコン実表示)。手作業での Recovery 配置 + bless snapshot は
+  上記の通り実証済みだが、自動経路そのものは次回組立で確認する。
+  hao payload 再生成 (narrowret) は未実施のまま。

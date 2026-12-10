@@ -28,6 +28,12 @@
 #      or prelinked install, cryptex cache build, snapshot/bless, post
 #      recipes incl. hao-opencore kc-binder bind+stamp and the
 #      reims-vgpu kext set, final ESP export)
+#   6. post-assembly fixups: target ESP AICPM pair disabled +
+#      DummyPowerManagement, then iconservicesagent cbz->tbz patch on
+#      the target System volume (RW mount, re-sign, hao stub cdhash
+#      rebind, bless --create-snapshot; scripts/icon-cache/
+#      fixup-iconservicesagent.py). Either failing stops explicitly;
+#      the ESP fixup runs first so an agent failure cannot undo it.
 # The target disk is never guessed: --target-disk diskN is required for
 # --execute, must differ from the kit/work disks, and golden-image.py's
 # DiskTarget re-checks it before erasing. If kit/hao-kit (the relocatable
@@ -161,6 +167,9 @@ cat <<'EOF'
    (layout -> System/Data materialize -> firmlinks -> ESP -> recipes:
     prelinked KC install, cryptex, snapshot, hao-opencore kc-binder
     bind/stamp, reims-vgpu kext set, final ESP)
+6. post-assembly fixups: ESP AICPM pair disabled + DummyPowerManagement;
+   target System volume RW-mounted, iconservicesagent patched
+   (cbz->tbz, re-signed, hao stub cdhash rebound), bless --create-snapshot
 EOF
 
 if [ "$EXECUTE" -eq 0 ]; then
@@ -198,6 +207,12 @@ if [ "${GG_RECOVERY_INSTALL_TEST:-}" != "1" ]; then
     done
 fi
 mkdir -p "$WORK"
+# System tools of the Recovery (codesign/bless/diskutil/mount are in its
+# command set); overridable only so synthetic tests can mock them.
+DISKUTIL="${GG_DISKUTIL:-diskutil}"
+BLESS="${GG_BLESS:-bless}"
+MOUNT="${GG_MOUNT:-mount}"
+ICON_FIXUP="${GG_ICON_FIXUP:-$KIT/scripts/fixup-iconservicesagent.py}"
 
 # Step 2: kit Python.
 PYTAR=""
@@ -314,6 +329,21 @@ PYEOF
     HAOKIT="$WORK/hao-kit-local"
 fi
 
+# Post-assembly fixup prerequisites are checked BEFORE the target disk
+# is erased: discovering a missing fixup script or codesign afterwards
+# would leave an assembled system with placeholder icons and no way to
+# patch it in this run.
+[ -f "$ICON_FIXUP" ] || {
+    echo "kit has no scripts/fixup-iconservicesagent.py; rebuild the kit" >&2
+    echo "(build-installer-kit.py stages it). Stopping before any write." >&2
+    exit 3; }
+for tool in "$DISKUTIL" "$BLESS" "$MOUNT" "${GG_CODESIGN:-codesign}"; do
+    command -v "$tool" >/dev/null 2>&1 || {
+        echo "required Recovery tool not found: $tool" >&2
+        echo "Stopping before any write to /dev/$TARGET_DISK." >&2
+        exit 3; }
+done
+
 LOCAL="$WORK/local"
 mkdir -p "$LOCAL"
 echo "== assemble: golden-assemble.sh $HAOKIT $LOCAL --disk $TARGET_DISK =="
@@ -328,19 +358,19 @@ set -- sh "$HAOKIT/assembly-source/golden-assemble.sh" "$HAOKIT" "$LOCAL" \
 # the kernel after launchd dyld ignition (hao never starts); disabling
 # it (plus DummyPowerManagement) boots to Setup Assistant/desktop.
 echo "== ESP fixup: disable AICPM pair, DummyPowerManagement =="
-ESP_PART=$(diskutil list -plist "/dev/$TARGET_DISK" | "$PYBIN" -c '
+ESP_PART=$("$DISKUTIL" list -plist "/dev/$TARGET_DISK" | "$PYBIN" -c '
 import plistlib, sys
-d = plistlib.load(sys.stdin.buffer)
+d = plistlib.loads(sys.stdin.buffer.read())
 for disk in d.get("AllDisksAndPartitions", []):
     for part in disk.get("Partitions", []):
         if part.get("Content") == "EFI":
             print(part["DeviceIdentifier"]); raise SystemExit
 sys.exit(1)
 ') || { echo "no EFI partition on $TARGET_DISK" >&2; exit 1; }
-diskutil mount "$ESP_PART" >/dev/null
-ESP_MNT=$(diskutil info -plist "$ESP_PART" | "$PYBIN" -c '
+"$DISKUTIL" mount "$ESP_PART" >/dev/null
+ESP_MNT=$("$DISKUTIL" info -plist "$ESP_PART" | "$PYBIN" -c '
 import plistlib, sys
-print(plistlib.load(sys.stdin.buffer)["MountPoint"])
+print(plistlib.loads(sys.stdin.buffer.read())["MountPoint"])
 ')
 "$PYBIN" - "$ESP_MNT/EFI/OC/config.plist" <<'PYEOF2'
 import plistlib, sys
@@ -363,7 +393,70 @@ if changed:
         plistlib.dump(cfg, fh)
 print("target ESP fixup: " + (", ".join(changed) or "already applied"))
 PYEOF2
-diskutil unmount "$ESP_PART" >/dev/null
+"$DISKUTIL" unmount "$ESP_PART" >/dev/null
+
+# Post-assembly iconservicesagent fixup: hao's narrowret table lacks
+# _ISProcessIsRoot, so the assembled user agent rejects every peer
+# (placeholder icons) unless its ARM cbz test is patched, re-signed and
+# the hao stub's carried cdhash rebound (docs/status.md 2026-12-10/11;
+# verified by hand via Recovery RW mount + bless snapshot). The ESP
+# fixup above is already applied and is not touched here. Any failure
+# stops explicitly: the assembled system is left un-blessed by this
+# step, never silently half-patched.
+echo "== iconservicesagent fixup: patch, re-sign, stub rebind, snapshot =="
+SYS_PART=$("$DISKUTIL" apfs list -plist | "$PYBIN" -c '
+import plistlib, sys
+target = sys.argv[1]
+d = plistlib.loads(sys.stdin.buffer.read())
+found = []
+for container in d.get("Containers", []):
+    stores = [s.get("DeviceIdentifier", "") for s in container.get("PhysicalStores", [])]
+    if not any(s == target or s.startswith(target + "s") for s in stores):
+        continue
+    for vol in container.get("Volumes", []):
+        if "System" in vol.get("Roles", []):
+            found.append(vol["DeviceIdentifier"])
+if len(found) != 1:
+    print("found %d System volumes on %s (want 1)" % (len(found), target), file=sys.stderr)
+    sys.exit(1)
+print(found[0])
+' "$TARGET_DISK") || {
+    echo "cannot identify the target System volume on $TARGET_DISK;" >&2
+    echo "assembly and ESP fixup are done, iconservicesagent is NOT patched." >&2
+    exit 1; }
+SYS_MNT="$WORK/system-rw"
+mkdir -p "$SYS_MNT"
+# RW mount of the System volume itself (not its boot snapshot), the
+# form hao's live patch uses: mount -o nobrowse -t apfs.
+"$MOUNT" -o nobrowse -t apfs "/dev/$SYS_PART" "$SYS_MNT" || {
+    echo "RW mount of System volume $SYS_PART failed;" >&2
+    echo "assembly and ESP fixup are done, iconservicesagent is NOT patched." >&2
+    exit 1; }
+agent_fail() {
+    echo "iconservicesagent fixup failed: $1" >&2
+    echo "assembly and ESP fixup are done; no new snapshot was blessed." >&2
+    "$DISKUTIL" unmount "$SYS_MNT" >/dev/null 2>&1 || true
+    exit 1
+}
+AGENT="$SYS_MNT/System/Library/CoreServices/iconservicesagent"
+[ -f "$AGENT" ] || agent_fail "no $AGENT on the target System volume"
+cp "$AGENT" "$WORK/iconservicesagent.orig" || agent_fail "cannot back up the agent"
+"$PYBIN" "$ICON_FIXUP" "$WORK/iconservicesagent.orig" \
+    "$WORK/iconservicesagent.patched" || agent_fail "patch/re-sign/rebind refused (above)"
+# Write in place: same inode, mode and owner as the assembled agent.
+cat "$WORK/iconservicesagent.patched" > "$AGENT" || agent_fail "cannot write $AGENT"
+cmp -s "$WORK/iconservicesagent.patched" "$AGENT" || agent_fail "written agent differs from patched copy"
+# Intel bless refuses snapshot options without --bootefi (golden-image.py
+# snapshot_command); the OCLP form also finds Preboot itself.
+case "$(uname -m)" in
+    x86_64) "$BLESS" --folder "$SYS_MNT/System/Library/CoreServices" \
+                --bootefi --create-snapshot || agent_fail "bless --create-snapshot failed" ;;
+    *)      "$BLESS" --mount "$SYS_MNT" --create-snapshot \
+                || agent_fail "bless --create-snapshot failed" ;;
+esac
+"$DISKUTIL" unmount "$SYS_MNT" >/dev/null || {
+    echo "warning: could not unmount $SYS_MNT; unmount it before rebooting" >&2; }
+echo "iconservicesagent fixup: patched agent blessed as the boot snapshot"
 
 echo "assembly finished. Set the startup disk to the new System volume and reboot"
 echo "through the target disk's OpenCore ESP (golden-image.py exported it)."
