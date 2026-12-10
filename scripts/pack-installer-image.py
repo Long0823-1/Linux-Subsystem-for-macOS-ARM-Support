@@ -140,7 +140,16 @@ def fixup_esp_config(tree):
     0x803 (untrusted kexts + unrestricted filesystem + unauthenticated
     root, hao's end-user value) and amfi boot-args are what
     recovery-install.sh --execute requires. Applied to the packed copy
-    only; the source ESP/config is not modified."""
+    only; the source ESP/config is not modified.
+
+    AppleIntelCPUPowerManagement(+Client) are disabled here too.
+    Measured 2026-12-10 on the assembled Golden Gate 27.2.1 target
+    (QEMU q35, Skylake-Client, iMac20,1): with the AICPM pair enabled
+    the first boot spins in the kernel right after launchd dyld
+    ignition and hao never starts; disabling the pair boots to
+    Setup Assistant/desktop, and re-enabling reproduces the stall.
+    HaoExec and the reims kexts are not the cause (both re-enabled
+    and verified booting)."""
     cfg_path = tree / "EFI" / "OC" / "config.plist"
     if not cfg_path.is_file():
         return
@@ -164,6 +173,15 @@ def fixup_esp_config(tree):
                     args = (args + " " + need).strip()
                     changed.append(need)
             vals["boot-args"] = args
+    for entry in cfg.get("Kernel", {}).get("Add", []):
+        if not isinstance(entry, dict):
+            continue
+        bundle = entry.get("BundlePath", "")
+        if bundle in ("AppleIntelCPUPowerManagement.kext",
+                      "AppleIntelCPUPowerManagementClient.kext"):
+            if entry.get("Enabled"):
+                entry["Enabled"] = False
+                changed.append(bundle + " disabled")
     if changed:
         with open(cfg_path, "wb") as fh:
             plistlib.dump(cfg, fh)
