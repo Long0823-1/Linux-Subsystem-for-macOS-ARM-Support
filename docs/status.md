@@ -107,3 +107,5 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   Darwin 27上でのreims-vgpu表示が成立した。
 - ARM単体ソフト実行確認: arm64専用jqバイナリを実行し正常終了。
   ネットワークも正常。
+- AMFI dyldポリシーパッチ再有効化でも正常ブート。
+  上流generic構成からの恒久差分はAICPM系無効のみ。
