@@ -96,3 +96,6 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   ログインしてデスクトップ表示を確認。初回ブート完了。
 - 残課題: 犯人kext切り分け (HaoExec/AICPM系)、reims-vgpu表示、
   arm64-onlyソフト実行、AOT消費確認、恒久config反映。
+- デスクトップでTerminal確認: macOS 27.2.1 / 26B131、Darwin 27.2.0
+  x86_64、AOTキャッシュ958件がSystem内に存在。arm64単体バイナリの
+  直接実行は未検証 (dittoはOperation not permitted、lipoはCLT無し)。
