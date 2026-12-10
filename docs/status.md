@@ -601,3 +601,149 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   ユーザ判断待ち。div3旧target群（43+43+41+41GB）も削除候補だが
   未承認のため削除していない。
 - Tahoe未変更。隔離lsmdは停止し、GG表示設定はdesktopへ復元。
+
+## 2026-12-11 sharingd SIGILL の因果確定・AirDrop/Handoff 可否
+
+### 結論
+
+- sharingd の SIGILL は、interface units 不在による「全引数スキャン」が
+  引き金で、直接の死因は sandbox による `SYS_sigreturn` 拒否
+  (EPERM) と、hao の user-space resume がこの mcontext を拒否することの
+  組み合わせ。因果は実機再現で確定した。
+- async provider 不在はこの crash の原因ではない。
+- AirDrop/Handoff は現構成では不可能。sharingd が死んでいることに加え、
+  Wi-Fi/Bluetooth ハードウェア自体が無い。どちらか一方を直しても使えない。
+
+### 実測 (Golden Gate 27.2.1 / 26B131、2026-12-11 06:53–07:03 JST)
+
+- launchd: `gui/501/com.apple.sharingd` は spawn scheduled、
+  runs=20、successive crashes=20、last terminating signal =
+  Illegal instruction: 4、minimum runtime=1200 (throttle)。
+  `com.apple.sharing.airdrop.service` /
+  `com.apple.sharing.handoff.advertising` /
+  `com.apple.sharing.handoff.scanning` 等の endpoint は全て inactive。
+- crash report (sharingd-*.ips、複数): EXC_BAD_INSTRUCTION / SIGILL、
+  main thread、`_sigtramp+51` → (無名) → libhao
+  `heap_guest_block+191` → `prepare_arg_in+155` →
+  `hao_thunk_native_args_mask+215` → `native_step+811`。
+  別 variant では `_dispatch_source_set_handler` → `_Block_copy` →
+  callback 経由で同じ `heap_guest_block` に至る。
+- 手動再現: `/usr/libexec/sharingd` を gg で直接起動すると同じく
+  SIGILL (exit 132)。`HAO_CRASH_TRACE=1` (GUARDED でも有効な診断
+  スイッチ) で hao の failed-sigreturn 報告を取得した:
+  - `failed __sigreturn ... _sigtramp+0x33 (ud2 after the call of
+    __sigreturn): errno=1 (EPERM) ... uctx readable, token matches
+    (xnu rule)`
+  - failed mcontext: rip=`hao_probe_read8_fail`、trapno=14 (SIGSEGV)、
+    faultvaddr=`0x3032000000`、uc_mcsize=`0xa48`
+  - last hao handler action: `a fault-tolerant read of 0x3032000000
+    faulted (signal 11): resumed at its fail label`
+  - step ring: 直前の native call は `dispatch_source_create`
+    (lr=sharingd+0x15abac)。その前段で SIGUSR1/SIGUSR2 (0x1e/0x1f) の
+    dispatch source 群を作成している。
+  - `HAO_NX_STATS=1` 併用: `signal returns: 0 user space, 19 kernel
+    (probe 0/19; kernel: state=19)`。probe fault の resume は全件
+    user-space 拒否 (RES_STATE) で kernel 経由になっていた。
+- unified log: sharingd は `Starting Up...` →
+  `Device Capabilities (Auto Unlock:YES, Handoff:YES, Instant
+  Hotspot:YES, AirDrop:YES, Remote Disc:NO)` →
+  `Acquired user interactive assertion` まで進み、起動後約 0.2–1 秒で
+  死ぬ。launchd は inefficient spawn を繰り返し throttle が伸びる。
+  Device Capabilities の YES はモデル判定で、実働ではない。
+- `/usr/lib/hao` に `if/`、`aot-list`、`async-contract.json`、
+  `libhao_async_contract.dylib` が無いことを再確認 (縮退構成のまま)。
+- 関連 daemon: user rapportd (pid 433)、nearbyd (pid 482)、
+  bluetoothd、airportd は稼働し、これらの crash report は無い。
+  system rapportd は not running (runs=0)。ただし下記の通り無線が
+  無いため continuity transport にはならない。
+- 無線: ネットワークは virtio-net の en0 (Ethernet、10.0.2.15) のみ。
+  Wi-Fi interface 無し (SPAirPort に interface なし、awdl0/llw0 不在、
+  IO80211 系 IOKit クラス無し)。Bluetooth は
+  `Chipset: APPLE_VIRTUAL / Address: NULL / State: Off` で実
+  コントローラ無し。QEMU デバイスは virtio-net + usb-kbd/tablet のみで
+  無線 passthrough 無し。既知の通り現構成では無線エミュレーション
+  不可で、Broadcom BCM94360 級の増設が要る。
+
+### 因果の分解 (hao-runtime d25585f 読解 + 実測)
+
+1. interface units (`/usr/lib/hao/if/<uuid>`、native library ごとの
+   型付き bridge plan) が無い library の関数は、compiled table
+   (narrowret/sigdb/stackargs 等) に無い限り UNKNOWN plan になり、
+   argmask 無しの全引数スキャン (x0–x7 + stack 8 slot) を受ける
+   (`include/hao/bridge.h`、`HAO_BR_SCAN_ALL`)。
+   `dispatch_source_create` は compiled table に無い。
+2. 全スキャンは各レジスタ値を block/byref 候補として
+   `prepare_arg_in` → `heap_guest_block` で調べる。無関係なレジスタに
+   残った `0x3032000000` のような値も heap 候補条件
+   (>=4GB、8 byte align、shared cache 外) を満たすため、
+   `hao_probe_read8` の fault-tolerant read で実際に読む。
+   未マップなので SIGSEGV が出る。ここまでは設計通りで、通常は
+   on_fault が fail label へ resume して「block ではない」で終わる。
+3. sharingd の sandbox は `SYS_sigreturn` を EPERM で拒否する
+   (hao-runtime `src/signals.c` の WindowManager 実測と同じ型)。
+   on_fault の resume が kernel 経由 (`_sigtramp` の `__sigreturn`)
+   になると、frame/token が正しくても EPERM で失敗し、`_sigtramp`
+   の ud2 で SIGILL になる。これが crash report の正体で、
+   heap_guest_block 自体が不正命令を実行したのではない。
+4. hao には sandbox 対策の user-space resume があるが、この
+   プロセスでは全件 RES_STATE で拒否された。uc_mcsize=`0xa48` は
+   AVX512 mcontext 相当で、guest CPUID は AVX512BW=0
+   (QEMU `-cpu Skylake-Client-noTSX-IBRS,...,x-avx512-xstate=on`。
+   host の Xeon Gold 6138 自体は AVX512BW を持つが guest モデルで
+   隠され、xstate だけ有効)。`resume_refused` は AVX512 mcontext を
+   AVX512BW がある場合のみ user-space resume するため、毎回
+   kernel 経由になる。sandbox 適用前は kernel resume が成功する
+   (19 件成功) が、適用後の最初の probe fault で死ぬ。
+5. async provider (`libhao_async_contract.dylib` +
+   `async-contract.json`) は Swift async 結果の公開ポリシーで、
+   不在時は「execution continues without adaptation」
+   (hao-runtime `docs/async-contract.md`)。今回の経路
+   (dispatch_source_create の引数スキャン) に async contract は
+   関与しておらず、不在が SIGILL を起こすことはない。ただし
+   Swift async 結果変換が要る経路の正しさは別途未検証のまま。
+
+つまり units 不在は「必要条件側の引き金」であり、単独の真因ではない。
+units があれば `dispatch_source_create` 等は masked plan になり
+無関係レジスタを probe しないため、この crash は起きない見込みだが、
+sandbox 適用後に probe fault が起きる他の経路 (UNKNOWN な private
+関数、block heal、Swift value probe 等) が残れば同じ死に方をする。
+逆に resume 側 (下記) を直せば units 無しでも probe fault を生き延びる。
+
+### 直せるか
+
+今回は直していない。理由と候補:
+
+- (A) hao-runtime 修正: AVX512 mcontext でも CPUID に AVX512BW が
+  無ければ fx+ymm のみで user-space resume する (zmm/k は実行不能な
+  CPU では使われていない)、または XSAVE/XRSTOR 方式にする。
+  正攻法だが libhao 再ビルド+System 配置+bless が要り、ビルド環境は
+  Tahoe guest 側にあるため今回の制約 (Tahoe 変更禁止) では実施不可。
+- (B) upstream payload の interface units (26B131 で 1895 件) と
+  async provider を入れる。自前 payload には無く、生成器/provider は
+  hao-runtime repo に含まれない (hao_ifunit.py は format writer のみ)。
+  入手経路が無いため実施不可。
+- (C) QEMU CPU 設定: `x-avx512-xstate=on` を外す、または
+  `+avx512bw` 等で guest CPUID と xstate を一致させる。mcontext が
+  AVX サイズになるか resume 条件を満たせば probe fault を生き延びる
+  見込み。ただし LSM の QEMU 引数生成への変更と GG 再起動が要り、
+  他作業への影響と macOS 側 CPU 判定への副作用が未検証のため、
+  今回は実施せず候補として記録する。
+- 環境スイッチでの回避は不可: sharingd は GUARDED tier で
+  `HAO_NO_PROBE` / `HAO_BRIDGE_CHECK` / `HAO_IF_DIR` は無視される。
+  boot-arg `hao_no_probe=1` も BOOT_DEV で release build では無効。
+
+### AirDrop/Handoff 確定事項
+
+- 現構成では不可能 (検証済み): (1) sharingd crash loop で
+  AirDrop/Handoff endpoint が inactive。(2) Wi-Fi interface と
+  AWDL が無く、Bluetooth 実コントローラも無い。AirDrop は
+  Wi-Fi+Bluetooth、Handoff は Bluetooth LE+Wi-Fi が前提のため、
+  sharingd だけ直しても、無線だけ足しても、単独では成立しない。
+- 成立条件 (未検証): BCM94360 級 Wi-Fi/Bluetooth の passthrough
+  (または同等エミュレーション) + 上記 (A)/(B)/(C) のいずれかで
+  sharingd を常駐させること + Apple ID/iCloud 等のアカウント条件。
+  rapportd/nearbyd/bluetoothd/airportd 自体は起動しているため、
+  daemon 不在が追加のブロッカーになるかは無線投入後に再確認する。
+- Tahoe 未変更。Arch 空き 21GB、削除なし。GG への変更は手動
+  sharingd 起動 3 回 (いずれも SIGILL で終了、/tmp にログ) のみで、
+  launchd の sharingd は従来通り spawn scheduled のまま。
