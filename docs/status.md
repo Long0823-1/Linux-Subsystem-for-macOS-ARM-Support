@@ -105,3 +105,5 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
 - reims系kext再有効化+reims-vgpuデバイスでログイン・デスクトップ到達。
   system_profilerで RX 570 / Metal 3 / 1920x1080 表示を確認。
   Darwin 27上でのreims-vgpu表示が成立した。
+- ARM単体ソフト実行確認: arm64専用jqバイナリを実行し正常終了。
+  ネットワークも正常。
