@@ -63,3 +63,18 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   (graft後全vCPU飽和・無言)。
 - AOTキャッシュ958件生成済み (guest ~/gg-exp/aot-26B131)。
 - 詳細は docs/self-installer.md。
+
+## 2026-12-10 AOT注入とboot14
+
+- AOT探索順は `/usr/lib/hao/aot` → `/private/var/db/hao`。PID 1 は
+  Data未マウント時点でexecされ、sandbox下デーモンもData側を読めないため
+  注入先はSystem一択 (hao-runtimeコードで確認)。
+- RecoveryからSystemボリューム本体をRWマウントし `usr/lib/hao/aot` へ
+  958件コピー (root:wheel 0755/0644)、`bless --create-snapshot` 成功。
+  旧スナップショット残置でロールバック可能。再インストール不要だった。
+- boot14 (reims-vgpu、hao_verbose/hao_aot_use/hao_diag_time有効):
+  serialは dyld cache mapped [launchd] まで進行 (46,996 bytes)。
+  その後10分以上 serial増分・ディスク書込みなし、全vCPU飽和。
+  QEMU monitorサンプリングでは全vCPU CPL=0、複数が同一カーネルRIPで
+  反復。デスクトップ未到達のまま切り分け継続中。
+- Dataボリュームへの書込みは組立以降なし (diagnostics/DiagnosticReports空)。
