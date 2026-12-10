@@ -242,3 +242,57 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   アイコン実表示)。手作業での Recovery 配置 + bless snapshot は
   上記の通り実証済みだが、自動経路そのものは次回組立で確認する。
   hao payload 再生成 (narrowret) は未実施のまま。
+
+## 2026-12-11 壁紙黒の切り分け (未解決)
+
+- Dockの `Bypassing wallpaper window creation in the Dock` は無条件経路
+  (Dock初期化から無条件に呼ばれる関数がlogを出す) で、macOS 27では
+  Dockが壁紙窓を作らずWallpaperAgent/WindowServer共有レイヤが提示する
+  設計。bypass自体は異常ではない。
+- 表示系は正常: Reims Display 1920x1080、Main/Online/Builtin、
+  NSScreen/CGMainDisplayID一致、CGDisplayCreateUUIDFromDisplayIDは
+  native x86_64で成功し現行display UUIDを返す。Storeに現行UUIDの
+  perDisplaySpaceエントリも作られる (NSWorkspace setDesktopImageURL
+  成功、読み戻しもMac Blue.heic)。
+- 失敗点はWallpaperAgentのexport: 起動直後は
+  `Unable to compute wallpaper to export due to missing main display`、
+  coordinatorは `No rebuild needed - state is unchanged`。
+  display modeを1680x944→1920x1080へ切り替えると
+  `displayDescriptorsChanged` が発火しmain displayは解決するが、
+  次に `missing resolved first space on main display` で止まる。
+  再起動するとmissing main displayへ戻る。
+- com.apple.spacesのCurrent Space uuidは空文字、ManagedSpaceID=1。
+  StoreのSpacesキーも空文字で一致している。firstSpaces解決
+  (DisplaySpacesInfo.firstSpaces / SpaceName) が空のままになる経路が
+  残課題。hao narrowret系BOOL問題がこの経路にもあるかは未確定。
+- 旧display UUIDエントリ (EncodedOptionValues空dataでdecode errorを
+  出していた) はStoreから除去済み (backup:
+  guest ~/Index.plist.bak-20261211-wallpaper)。decode errorは消えたが
+  壁紙黒は解消しない。静止画設定、WallpaperAgent/Dock再起動、
+  display mode往復でも黒のまま (Windowスクショ
+  gg-wallpaper-after-store-clean-20261211.png、Dock/Finderアイコンは
+  実表示)。
+- SystemSafeBoot=1 (CGSession/IOConsoleUsers) は異常値だが
+  kern.safeboot=0、loginwindow safeBoot=0、メニューバーにSafe Boot
+  表示なし。因果は未確定。
+- 次手: DisplaySpacesInfo/firstSpacesの供給元 (Dock XPC
+  displaySpacesInfoUpdate) とSpaceName(rawValue:) の空文字扱いを
+  翻訳実行下で実測するか、export controllerのfallback patchを
+  iconservicesagent方式で組立時fixupへ入れるか判断する。
+
+## 2026-12-11 黒画面ブート停滞の再発条件と復旧手順
+
+- 停滞は変更後の初回再起動で2回発生し、次回ブートで正常化した
+  (pmset/画面ロック抑止後、patched iconservicesagent System配置+
+  bless後)。通常再起動が成功した例も複数あり、再発率・真因は未確定。
+- 停滞ブートの署名: serialはHANDOFF TO XNUまで到達、qemu.logが
+  約26KBで停滞、`GuestBundle { found: 3, gate: 8 }` のみで
+  doorbell bind/IOSurface行が無い。正常ブートは
+  `found: 1, gate: 3` → doorbell bind → IOSurface行継続、SSH応答、
+  自動ログインでデスクトップ到達。
+- 復旧: SSH無応答+黒画面+qemu.log停滞を確認したら、QMP quit
+  (qmp.sock) して再起動、またはlsm stop/start。どちらも復旧実績あり、
+  ディスク破損報告なし。quit前にqemu.log/serial.logを退避すること
+  (5世代ローテーションで消える)。
+- Arch空き29GB (97%使用)。GG disk backup約43GB
+  (disk.qcow2.bak-20261210-graphics) の削除/移動はユーザ判断待ち。
