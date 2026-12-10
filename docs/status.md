@@ -117,3 +117,5 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   recovery-install.sh組立後fixup (AICPM無効+DPM) を追加。
 - ArchデスクトップWindow表示 (gtk) でログイン・デスクトップ到達。
   8/12GiB+他VM同時実行ではdyld mapped地点で停滞、16GiB単独で正常。
+- lsm-guest-agent 0.3.30をGG guestへ導入、TCP接続確認。
+  画面収録/アクセシビリティ権限は未許可。
