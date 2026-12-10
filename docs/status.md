@@ -110,3 +110,6 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
 - AMFI dyldポリシーパッチ再有効化でも正常ブート。
   上流generic構成からの恒久差分はAICPM系無効のみ。
 - DummyPowerManagement=trueでも正常ブート。pack fixupへ追加。
+- AOTキャッシュ消費確認: hao_verboseブートでlaunchd用cache
+  loaded (24753 blocks)。verbose診断ブート自体は早期停滞したため
+  診断argsは除去し通常構成へ復帰。
