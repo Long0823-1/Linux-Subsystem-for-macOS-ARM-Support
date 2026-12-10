@@ -168,3 +168,36 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   修正しWallpaperAgent再起動しても黒のまま。presentation mode locked滞留 /
   SkyLight共有レイヤ提示経路が残課題。About画像・Finder Utilities実表示は
   Window前面化できず未再確認 (agent正常化で経路自体は開通)。
+
+## 2026-12-11 グラフィック正常化 (恒久化検証)
+
+- narrowret patchを作成 (`patches/hao-runtime-narrowret-iconservices.patch`:
+  `_ISProcessIsRoot` / `_ISShouldSkipCacheForIcon` をkind 'B'で追加)。
+  Tahoe guest作業領域のtree (d25585f + SDK26互換) に適用しmake成功、
+  新libhao.dylib sha256 `e034c404…` (両シンボル文字列入り、codesign検証済み)。
+  hao / hao-stubのhashは従来と一致。
+- RecoveryでSystemボリュームをRWマウントし新libhaoを配置、bless
+  --create-snapshot。再起動後も新libhaoが読まれることを確認したが、
+  Finder Utilitiesはplaceholder・Finder高CPUが再発した。つまりこの
+  経路ではnarrowret表追加だけでは効かない (agent AOTキャッシュ焼き込み、
+  またはarm64内呼び出しでbridge名引きを経由しない可能性)。payload再生成は
+  未実施のため、kit側にゲートを追加: `build-installer-kit.py` が
+  hao_runtime payloadのlibhaoに両シンボルが無いkitをcompleteにしない
+  (合成kitでmissing検出/充足時0件を確認)。patch scriptもkit scriptsへ同梱。
+- 恒久化の実証はagent patchのSystem配置: patched iconservicesagent
+  (cbz->tbz、再署名+hao-embed済みcopy) をRecovery RWマウントで
+  `/System/Library/CoreServices/iconservicesagent` へ配置しbless
+  --create-snapshot。再起動後、override無しでsystem agentが起動し、
+  Finder Utilities全アイコン・Dock・System Settingsサイドバー実表示、
+  Finder CPU低下をWindowスクショ確認
+  (gg-final-agent-patched-20261211.png)。About This MacのiMac画像も
+  実表示確認 (gg-about-final2-20261211.png)。再起動1回目は黒画面で
+  SSH無応答のためQMP quit+再起動で復旧 (既知の黒画面停滞)。
+- 壁紙黒は未解決。静止画 (madesktop / PNG) 設定、WallpaperAgent/Dock
+  再起動でも黒のまま (画素実測 (0,0,0))。設定値はSystem Eventsで
+  読み戻せる。presentation locked / SkyLight共有レイヤ提示経路が残課題。
+- shader/user-template: shader-cachesはreimsでは不要 (ドライバ固有
+  キャッシュ、docs/gpu-reims-vgpu.md)。PerUserSeed/metalは空でseedは
+  0 treesだが描画は成立。user-templateはSystem/Library/User Template
+  実在。どちらも追加配置不要と判断。
+- Arch空き33GB。Tahoe VM・ディスク無変更 (guest作業領域のみ使用)。

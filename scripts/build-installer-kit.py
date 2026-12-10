@@ -229,6 +229,22 @@ def main(argv=None):
         staged += stage_tree(src, out / "self-built" / rel, args.link)
         print(f"self-built {rel}")
 
+    # IconServices narrowret gate: a hao_runtime payload whose libhao lacks
+    # the private BOOL entries makes the per-user iconservicesagent reject
+    # every peer (placeholder icons). Refuse to call such a kit complete;
+    # regenerate the payload with
+    # patches/hao-runtime-narrowret-iconservices.patch applied.
+    if artifacts:
+        libhao = artifacts / "hao_runtime/root/usr/lib/hao/libhao.dylib"
+        if libhao.exists():
+            blob = libhao.read_bytes()
+            for sym in (b"_ISProcessIsRoot", b"_ISShouldSkipCacheForIcon"):
+                if sym not in blob:
+                    missing.append(
+                        f"hao_runtime libhao narrowret {sym.decode()} "
+                        "(regenerate payload with "
+                        "patches/hao-runtime-narrowret-iconservices.patch)")
+
     overlay = []
     if args.hao_patcher:
         hao = Path(args.hao_patcher).expanduser()
@@ -309,6 +325,14 @@ def main(argv=None):
         missing.append("packs/gg-libs (libpanel.5.4/libncurses.5.4 for Recovery CPython)")
     stage_file(HERE / "self-installer" / "inputs.json", out / "scripts" / "inputs.json")
     staged.append(out / "scripts" / "inputs.json")
+    # iconservicesagent cbz->tbz patch for the post-assembly fixup in
+    # recovery-install.sh (narrow BOOL return; see docs/status.md).
+    patch_agent = HERE / "icon-cache" / "patch-iconservicesagent.py"
+    if patch_agent.is_file():
+        stage_file(patch_agent, out / "scripts" / "patch-iconservicesagent.py")
+        staged.append(out / "scripts" / "patch-iconservicesagent.py")
+    else:
+        missing.append("scripts/icon-cache/patch-iconservicesagent.py")
 
     staged = sorted(set(staged))
     kit = {
