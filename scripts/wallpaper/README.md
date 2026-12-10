@@ -95,3 +95,56 @@ was also reproduced (`redprobe dock=1`, with/without order, level
 in Dock's wallpaper path (all BOOL checks are tbz/tbnz bit0 or
 masked); next analysis target is Wallpaper.framework's
 Manager.makeFirstSpace internals.
+
+## makeFirstSpace / OffscreenWindow internals (2026-12-11, later)
+
+Wallpaper.framework has no on-disk binary (dyld cache only); the
+x86_64 slice was dumped from a live GG process (ruby Fiddle dlopen +
+`_dyld_get_image_header` + segment walk) and disassembled on Arch.
+`Manager.makeFirstSpace` (TEXT+0x2fa06) does **not** acquire an
+assertion, receive/host a CALayerHost, or order a window: it
+validates the space name (invalid → throws "Invalid Space Name …")
+and records the first-space mapping in a Manager dictionary field,
+with a change-notification helper call when the value changes.
+`Manager` exports contain no hosting API at all (only
+makeFirstSpace / makeMainDisplay / init / metadata).
+`DisplayAssertion` exports `layer` (CALayer), `display`, `spaceName`
+and async inits; WallpaperAgent replies with an assertion
+`contextID` (`AssertionReply(id:contextID:)`), so the client side
+hosts a CALayerHost for that context — but Dock bypasses window
+creation, so in GG nobody hosts it, and WallpaperAgent itself owns
+no window (its OffscreenWindow is never created in GG).
+
+WallpaperAgent OffscreenWindow init (arm64e 0x1001abbb4) confirmed:
+plain `[CAContext remoteContext]` (no options/displayId), SkyLight
+window via wrapper 0x1001ac5e8 → `SLSNewWindowWithOpaqueShapeAndContext`,
+then CATransaction closure 0x1001ac6b8 → 0x1001ac218:
+setColorSpace(display) → setLayer → anchorPoint (0,0) → bounds →
+SLSTransaction title/resolution/order(1,0)/level(desktop-2)/
+commit(3). No extra hosting step exists to copy.
+
+New redprobe evidence (native x86_64, launchd gui/501, QMP
+screendump pixel checks): the window **is** ordered in and in the
+active space when queried after commit settles
+(`SLSWindowIsOrderedIn=1`, spaces=[4]; the immediate post-commit
+inspect reads false/empty — async). It covers the screen with an
+opaque black surface (menu bar area included). `ctx.layer`
+readback is correct (bounds 1920x1080, opaque, red backgroundColor,
+anchor (0,0)); display colorSpace is valid ("Reims Display" ICC).
+Still black with every added variable: `remoteContextWithOptions:`
+{ displayId }, setDisplayNumber(main), setDisplayMask(1),
+setLevel(1000), setGPURegistryID(Metal device registryID),
+sRGB colorSpace override, opaque region = frame instead of NaN
+region, mutate+flush+waitForRendering. Context defaults in GG:
+displayId=0, displayMask=0, displayNumber=0, GPURegistryID=0,
+valid=1, contentsFormat=RGBA8. NSWindow creation hangs in a fresh
+native process too (log stops at "nswin creating"), while existing
+translated apps' windows render. Conclusion: CAContext layer-tree
+content is not rendered into the window surface in GG at all —
+the failure is below the hosting sequence (WindowServer/CA
+rendering of remote contexts, or a narrowret-style BOOL
+misjudgement in that path), not a missing order/space/display
+association step. Next: compare against a working remote-context
+consumer in GG (e.g. Dock layer-20 window's own context), or
+inject into Dock and set the existing layer-20 window's layer
+contents directly.

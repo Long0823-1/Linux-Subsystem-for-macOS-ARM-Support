@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import QuartzCore
+import Metal
 #if canImport(Darwin)
 import Darwin
 #endif
@@ -20,6 +21,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
     var ctx: NSObject?
     var wid: Int32 = 0
     var layer: CALayer?
+    var win: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         log("didFinishLaunching opt=\(opt)")
@@ -68,6 +70,27 @@ final class Delegate: NSObject, NSApplicationDelegate {
     func show(layer: CALayer, frame: CGRect) {
         if oi("dock", 0) == 1 { showDock(layer: layer, frame: frame); return }
         if oi("wa", 0) == 1 { showWA(layer: layer, frame: frame); return }
+        if oi("nswin", 0) == 1 {
+            log("nswin creating")
+            let w = NSWindow(contentRect: frame, styleMask: [.borderless],
+                             backing: .buffered, defer: false)
+            w.level = NSWindow.Level(rawValue: oi("level", 1000))
+            w.isOpaque = true
+            w.backgroundColor = .red
+            w.hasShadow = false
+            w.ignoresMouseEvents = true
+            w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+            let v = NSView(frame: frame)
+            v.wantsLayer = true
+            layer.frame = frame
+            v.layer?.addSublayer(layer)
+            w.contentView = v
+            win = w
+            log("nswin orderFrontRegardless wid=\(w.windowNumber)")
+            w.orderFrontRegardless()
+            log("nswin ordered visible=\(w.isVisible) wid=\(w.windowNumber)")
+            return
+        }
         let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
         log("skylight dlopen: \(sky != nil)")
         func sym<T>(_ n: String, _ t: T.Type) -> T { unsafeBitCast(dlsym(sky, n)!, to: t) }
@@ -169,7 +192,29 @@ final class Delegate: NSObject, NSApplicationDelegate {
         let cid = sym("CGSMainConnectionID", (@convention(c) () -> Int32).self)()
         let ctxClass = NSClassFromString("CAContext") as! NSObject.Type
         let ctx: NSObject
-        if oi("cgsctx", 0) == 1 {
+        if oi("listctx", 0) == 1 {
+            var count: UInt32 = 0
+            if let methods = class_copyMethodList(ctxClass, &count) {
+                for i in 0..<Int(count) {
+                    log("ctxmethod \(NSStringFromSelector(method_getName(methods[i])))")
+                }
+                free(methods)
+            }
+            var mcount: UInt32 = 0
+            if let methods = class_copyMethodList(object_getClass(ctxClass), &mcount) {
+                for i in 0..<Int(mcount) {
+                    log("ctxclassmethod \(NSStringFromSelector(method_getName(methods[i])))")
+                }
+                free(methods)
+            }
+        }
+        if oi("ctxopt", 0) == 1 {
+            typealias CtxOptFn = @convention(c) (AnyClass, Selector, AnyObject?) -> Unmanaged<NSObject>
+            let sel = NSSelectorFromString("remoteContextWithOptions:")
+            let imp = ctxClass.method(for: sel)!
+            let opts: NSDictionary = ["displayId": NSNumber(value: CGMainDisplayID())]
+            ctx = unsafeBitCast(imp, to: CtxOptFn.self)(ctxClass, sel, opts).takeUnretainedValue()
+        } else if oi("cgsctx", 0) == 1 {
             typealias CtxFn = @convention(c) (AnyClass, Selector, Int32, AnyObject?) -> Unmanaged<NSObject>
             let sel = NSSelectorFromString("contextWithCGSConnection:options:")
             let imp = ctxClass.method(for: sel)!
@@ -186,8 +231,13 @@ final class Delegate: NSObject, NSApplicationDelegate {
         var rect = frame
         _ = sym("CGSNewRegionWithRect", NewRegion.self)(&rect, &shape)
         var opaque: UnsafeMutableRawPointer? = nil
-        var nanRect = CGRect(x: CGFloat.nan, y: CGFloat.nan, width: CGFloat.nan, height: CGFloat.nan)
-        _ = sym("CGSNewRegionWithRect", NewRegion.self)(&nanRect, &opaque)
+        if oi("opaque", 1) == 2 {
+            var r = frame
+            _ = sym("CGSNewRegionWithRect", NewRegion.self)(&r, &opaque)
+        } else if oi("opaque", 1) == 1 {
+            var nanRect = CGRect(x: CGFloat.nan, y: CGFloat.nan, width: CGFloat.nan, height: CGFloat.nan)
+            _ = sym("CGSNewRegionWithRect", NewRegion.self)(&nanRect, &opaque)
+        }
 
         var tags: [UInt32] = [0x00019400, 0x80040040]
         if let t = opt["tags"] { tags = t.split(separator: ",").map { UInt32($0, radix: 16) ?? 0 } }
@@ -210,10 +260,27 @@ final class Delegate: NSObject, NSApplicationDelegate {
             ctx.setValue(NSNumber(value: 1000), forKey: "level")
             log("ctx level set")
         }
+        if oi("ctxgpu", 0) == 1 {
+            let dev = MTLCreateSystemDefaultDevice()
+            log("metal device=\(String(describing: dev)) registryID=\(dev?.registryID ?? 0)")
+            if let dev = dev {
+                ctx.setValue(NSNumber(value: dev.registryID), forKey: "GPURegistryID")
+            }
+        }
+        if oi("ctxmask", 0) != 0 {
+            ctx.setValue(NSNumber(value: oi("ctxmask", 0)), forKey: "displayMask")
+            log("ctx displayMask set \(oi("ctxmask", 0))")
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let cs = CGDisplayCopyColorSpace(CGMainDisplayID())
-        ctx.perform(NSSelectorFromString("setColorSpace:"), with: cs)
+        log("displayColorSpace=\(String(describing: cs)) mainDisplay=\(CGMainDisplayID())")
+        if oi("nocs", 0) == 0 {
+            ctx.perform(NSSelectorFromString("setColorSpace:"), with: cs)
+        }
+        if oi("srgb", 0) == 1 {
+            ctx.perform(NSSelectorFromString("setColorSpace:"), with: CGColorSpace(name: CGColorSpace.sRGB)!)
+        }
         ctx.perform(NSSelectorFromString("setLayer:"), with: layer)
         layer.anchorPoint = .zero
         layer.bounds = CGRect(x: 0, y: 0, width: frame.width, height: frame.height)
@@ -300,7 +367,8 @@ final class Delegate: NSObject, NSApplicationDelegate {
             typealias Order = @convention(c) (Int32, Int32, Int32, Int32) -> Int32
             log("direct SLSOrderWindow rc=\(sym("SLSOrderWindow", Order.self)(cid, wid, 1, 0))")
         }
-        log("ctx contextId=\(ctx.value(forKey: "contextId") ?? "?") level=\(ctx.value(forKey: "level") ?? "?") displayId=\(ctx.value(forKey: "displayId") ?? "?") valid=\(ctx.value(forKey: "valid") ?? "?")")
+        log("ctx layer=\(String(describing: ctx.value(forKey: "layer"))) layer bounds=\(layer.bounds) frame=\(layer.frame) bg=\(String(describing: layer.backgroundColor)) opaque=\(layer.isOpaque) hidden=\(layer.isHidden) opacity=\(layer.opacity)")
+        log("ctx contextId=\(ctx.value(forKey: "contextId") ?? "?") level=\(ctx.value(forKey: "level") ?? "?") displayId=\(ctx.value(forKey: "displayId") ?? "?") valid=\(ctx.value(forKey: "valid") ?? "?") displayMask=\(ctx.value(forKey: "displayMask") ?? "?") displayNumber=\(ctx.value(forKey: "displayNumber") ?? "?") gpuRegistryID=\(ctx.value(forKey: "GPURegistryID") ?? "?") options=\(ctx.value(forKey: "options") ?? "?") contentsFormat=\(ctx.value(forKey: "contentsFormat") ?? "?")")
     }
 
     func showDock(layer: CALayer, frame: CGRect) {
