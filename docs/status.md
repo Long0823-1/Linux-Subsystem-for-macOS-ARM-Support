@@ -122,3 +122,4 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
 - guest agent権限 (画面収録/アクセシビリティ) 付与、window一覧受信確認。
 - LSM VM「GoldenGate」として登録、lsm runtime startで
   Window表示・デスクトップ到達。guest agent導入済み。
+- verbose boot-args除去、通常表示ブート確認。
