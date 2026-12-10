@@ -123,3 +123,23 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
 - LSM VM「GoldenGate」として登録、lsm runtime startで
   Window表示・デスクトップ到達。guest agent導入済み。
 - verbose boot-args除去、通常表示ブート確認。
+
+## 2026-12-10 グラフィック正常化 (アイコンキャッシュ生成)
+
+- icon store/index形式を実測で確定: index v11・4000 bucket・record 172B、
+  `.isdata` unitは48B header + RGBA premultiplied raw。
+  詳細は `scripts/icon-cache/README.md`。
+- 自プロセス内 `ISGenerationRequest.generateImage` でbundleアイコンを
+  描画し、GG形式unit/recordを生成するgeneratorを実装
+  (`scripts/icon-cache/`)。Tahoeは参照のみで変更していない。
+- 68 app (System/Applications、Utilities、Safari、Finder、Dock) で
+  unit 884件・record 1904件、さらにdescriptor variant record 59024件を
+  生成し、共有storeとggユーザindexへ注入。Calculator実アイコン
+  (1024px) とDockアイコン実表示をWindowスクショで確認。
+- PerUserSeedへ icon index / font registry (user font folder中立化済み) /
+  wallpaper export を配置。新規アカウントggtest2でseed chainが
+  wallpaper・icon・font全て配置成功を確認 (peruser-seed.log)。
+- 未解決: Finder Utilitiesアイコンは依然placeholder、壁紙は黒
+  (ロック画面壁紙は正常)、About This Mac画像未再確認、
+  shader/user-template payload未配置、Safari symlink経由アイコン未確認。
+  iconservicesagentのpeer拒否自体は未修正で、キャッシュ注入で回避している。
