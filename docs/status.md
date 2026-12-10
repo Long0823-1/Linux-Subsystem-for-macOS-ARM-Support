@@ -337,3 +337,42 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
   をiconservicesagent方式 (両ARM slice patch+再署名+stub cdhash再束縛+
   bless) で試し、組立時fixupへ自動化する。
 - Tahoe未変更。Arch空き29GB、GG disk backup未削除。
+
+## 2026-12-11 壁紙黒の続報2 (Dock/WallpaperAgent patch実測、未解決)
+
+- Tahoe比較: com.apple.spaces spans-displays key無し、単一display
+  Main、Current Space/Spaces[0] uuid="" が正常。GGの注入UUIDは
+  正常形ではない。Tahoe Storeは AllSpacesAndDisplays/SystemDefault
+  linked・default provider・EncodedOptionValues="$null"。
+  GGのStoreは EncodedOptionValues が空dataで書かれ、
+  `Failed to decode option values … string is empty` が出る。
+  "$null"へ直しても agent が空dataで書き戻す場合がある。
+- Dock patch (scripts/wallpaper/fixup-dock.py): spaceBecameFirst
+  gate (tbz->b) + spacesSpansDisplays objc stubを return NO 化。
+  両ARM slice patch+再署名+stub cdhash再束縛し、launchd override
+  (~/gg-wallpaper-fix/Dock.patched) で実機起動確認。handleDisplay
+  Reconfig logは Delayed から Updating desktop picture に変わったが、
+  export missing first space は残り、壁紙黒のまま。
+- WallpaperAgent patch (scripts/wallpaper/fixup-wallpaperagent.py):
+  export controllerの missing main display / missing resolved
+  first space 両bail-out (b.ne) を無条件分岐化。裸コピーは
+  POSIXSpawnType=App のため署名エラー -67030 でcrash loop。
+  .app bundle内配置でoverride起動確認。export missing logは
+  消え、既存exported wallpaper (aerials choice) を読むようになった。
+- それでもデスクトップ壁紙は黒 (QMP screendump画素(0,0,0)、
+  Dock layer20全画面窓は存在、alpha=1)。Store削除→default再生成、
+  EncodedOptionValues "$null"化、Mac Blue/~/Pictures画像設定、
+  display mode往復、enableDebugOverlayForPresentationMode削除、
+  Dock/WallpaperAgent再起動のいずれでも黒のまま。
+  `Failed transformation of image choice. No files include in the
+  descriptor.` と coordinator `No rebuild needed - state is
+  unchanged` / displaySpacesInfoUpdate が残る。Dockは
+  `Bypassing wallpaper window creation in the Dock` (macOS 27では
+  無条件) で、壁紙surface供給はWallpaperAgent側。
+- 結論: export経路のmissingはpatchで解消したが、デスクトップ
+  描画経路 (coordinator state / DisplaySpacesInfo.firstSpaces構築)
+  が未解明。次手は dyld cache内Wallpaper frameworkの
+  firstSpaces構築と coordinator rebuild条件を読むこと。
+  patchは組立時fixup未組込み、System配置未実施 (overrideのみ、
+  再起動でSystem版に戻る)。synthetic test 4件pass。
+- Tahoe未変更 (参照・コピーのみ)。Arch空き29GB、backup未削除。

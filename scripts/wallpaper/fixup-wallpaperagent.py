@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""WallpaperAgent export fallback fixup: patch + re-sign + stub rebind.
+
+  fixup-wallpaperagent.py IN OUT [--codesign PATH]
+
+IN is the installed (hao-embedded) WallpaperAgent. The export
+controller computes the wallpaper to export for the login window;
+on Golden Gate it bails with "missing main display" /
+"missing resolved first space on main display" because
+DisplaySpacesInfo carries no resolved first space. Both bail-out
+branches (b.ne to the success path) become unconditional branches,
+so export falls through with the SystemDefault/allDisplays choice
+already in hand instead of returning an error.
+
+Note: the patched binary must run from inside a .app bundle
+(POSIXSpawnType=App); a bare copy crash-loops with code-signature
+error -67030. In the System volume it replaces the bundle
+executable in place, which satisfies this.
+
+Re-signing and hao stub cdhash rebinding are
+scripts/icon-cache/fixup-iconservicesagent.py's, unchanged.
+Refuses unless every site is found exactly once (or already patched).
+"""
+import importlib.util
+import sys
+from pathlib import Path
+
+_spec = importlib.util.spec_from_file_location(
+    "fixup_iconservicesagent",
+    Path(__file__).resolve().parent.parent / "icon-cache" /
+    "fixup-iconservicesagent.py")
+fix = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(fix)
+
+SITES = [
+    # missing main display: b.ne +0xe8 -> b +0xe8
+    (bytes.fromhex("41070054f80319aaa08356f8"),
+     bytes.fromhex("3a000014f80319aaa08356f8")),
+    # missing resolved first space: ldp; b.ne +0x128 -> ldp; b +0x128
+    (bytes.fromhex("bb6777a941090054a08356f8"),
+     bytes.fromhex("bb6777a94a000014a08356f8")),
+]
+
+
+def patch_arm(mo):
+    out = bytearray(mo)
+    already = True
+    for gate, patched in SITES:
+        def sites(pat):
+            hits, p = [], 0
+            while True:
+                i = mo.find(pat, p)
+                if i < 0:
+                    return hits
+                hits.append(i)
+                p = i + 4
+        g, p = sites(gate), sites(patched)
+        if len(g) == 1 and not p:
+            out[g[0]:g[0] + len(gate)] = patched
+            already = False
+        elif len(p) == 1 and not g:
+            pass
+        else:
+            raise fix.Refused(
+                "expected exactly one site, found gate=%d patched=%d"
+                % (len(g), len(p)))
+    return bytes(out), already
+
+
+fix.patch_arm = patch_arm
+
+if __name__ == "__main__":
+    raise SystemExit(fix.main())
