@@ -99,3 +99,6 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
 - デスクトップでTerminal確認: macOS 27.2.1 / 26B131、Darwin 27.2.0
   x86_64、AOTキャッシュ958件がSystem内に存在。arm64単体バイナリの
   直接実行は未検証 (dittoはOperation not permitted、lipoはCLT無し)。
+- 犯人切り分け完了: HaoExec再有効化では正常ブート、
+  AppleIntelCPUPowerManagement+Client再有効化で停滞再現。
+  恒久構成はAICPM系無効、HaoExec有効とする。
