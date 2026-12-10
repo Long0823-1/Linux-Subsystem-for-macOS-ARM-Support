@@ -520,3 +520,28 @@ icon-caches patch.json再生成のうえstage-kit再実行すること。
   bypass する場合は hao-runtime 縮退構成 (units/AOT/async 無し) か
   GG27 の Dock/WallpaperAgent が要求する display descriptor 条件を
   調べる。再起動後の維持は他担当作業中のため未実施。
+
+## グラフィック正常化続行 (2026-12-10 22:36 JST 実測)
+- GG disk.qcow2 のバックアップ (`disk.qcow2.bak-20261210-graphics`、
+  qemu-img check rc=0) を取ってから Recovery で gg パスワードを
+  再ローテーションし、autoLoginUser / kcpassword / SSH鍵 / sshd を
+  同期、`/private/etc/sudoers.d/gg` (NOPASSWD) で root 経路を作成。
+  通常起動で自動ログイン・SSH鍵・sudo root を確認。平文記録なし。
+- 表示スリープ/画面ロック抑止 (pmset displaysleep/sleep/disksleep/
+  powernap=0、screensaver idleTime/askForPassword=0)。再起動1回目は
+  黒画面・SSH無応答で停滞し、lsm stop/start で復旧した。
+- `/Library/Caches/com.apple.iconservices.store` 実体は .isdata 2件
+  のみ (16K)。PerUserSeed 不在。Enable-Private-Data 配置と
+  iconservices/wallpaper subsystem debug 化後も `<private>` は残り、
+  iconservices subsystem log は compose failure のみ。
+  WallpaperAgent「missing main display」は継続。
+- hao-patcher `golden-gate-user-seed` の runtime
+  (local.peruser-seed.plist + build 26B131 + seed.zsh) を GG へ配置し
+  bootstrap 成功。新規アカウント ggtest (502) 作成で seed chain が
+  発火し、wallpaper/LS/icon/font/metal 全て payload 不在で skip、
+  seeded 記録を確認。seed 機構は動作しており、不足は harvest
+  payload (icon-caches / font-registry / shader-caches /
+  user-template) そのもの。
+- 未解決: Finder/Dock アイコン空白、黒壁紙、About 画像。次手は
+  26B131 harvest 入手、または Tahoe 側で GG bundle アイコンを描画
+  して 172B record / store unit を生成する generator 実装。
