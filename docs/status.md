@@ -54,3 +54,12 @@ hao リリース待ちと並行し、[self-installer.md](self-installer.md) の�
 (`scripts/recovery-install.sh`、dry-run 既定) が動作する。Arch 側実験領域は
 `~/gg-self-installer-exp` (空き 316G 確認済み)。自前生成物 (prelinked KC、
 IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が残る。
+
+## 2026-12-10 更新
+
+- 自前インストーラで実インストール完走 (assembly rc=0, macOS 27.2.1)。
+- 初回ブート: Darwin 27.2.0 kernel、root mount、launchd cryptex graft、
+  reims-vgpu Metal pipeline生成まで確認。デスクトップ未到達
+  (graft後全vCPU飽和・無言)。
+- AOTキャッシュ958件生成済み (guest ~/gg-exp/aot-26B131)。
+- 詳細は docs/self-installer.md。
