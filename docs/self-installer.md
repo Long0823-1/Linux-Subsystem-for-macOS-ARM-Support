@@ -476,3 +476,23 @@ reims kext 3件追加。
 その後全vCPU飽和で無言 (32vCPUでも同じ)。reims-vgpu Metal pipeline
 生成は確認。縮退hao-runtime (units/AOT/async無し) による初回JIT
 thrashか否か未確定。target-assembled.qcow2が組立直後バックアップ。
+
+グラフィック正常化 (2026-12-10 実測): 黒壁紙・Finder/Dockアイコン空白・
+About画像欠落。原因の確定部分: assembly時にoptional cache系4件
+(user-seed/user-template/font-registry/icon-caches) が入力artifact不在で
+skipされ、PerUserSeed不在、新規アカウントの
+C/com.apple.iconservicesにstore.indexが無い。Finder logは
+「Failed to open store index errno 2」「Failed to generate image 4097」、
+Dockは「Failed to get the icon cache path」でExcUserFault。
+空store.index (v11/4000 buckets) 配置+再起動でも解消せず、
+NSWorkspace iconForFileはplaceholder (alpha最大34) を返す。
+つまり描画・書込経路自体がこのguestでは成立しておらず、
+harvest済みicon cachesの同梱が前提になる。壁紙はaerial動画
+(4C108785-...mov) が未取得で黒く、Tahoeからコピーしても
+WallpaperAgent表示は復旧しなかった (別原因、未確定)。
+対策: build-installer-kit.pyにゲート追加。hao-kitのpost/に
+cache系4recipeが無い、またはoptional.jsonにskippedがあれば
+complete=Falseで不足を明示する。恒久修正はhao src/cache/seedsで
+3 artifact (icon/font/template) をharvest生成し、row再pin+
+icon-caches patch.json再生成のうえstage-kit再実行すること。
+現guestからはstore自体が無いためharvestできない。

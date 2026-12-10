@@ -257,6 +257,26 @@ def main(argv=None):
             # in the darwin27-kernel hook the assembly cannot link the KC.
             missing.append("hao-kit hooks/*/prelinked/prelinked.json "
                            "(recovery-only kit needs the prelinked KC staged)")
+        # Optional cache recipes must not skip silently: without
+        # user-seed/user-template/font-registry/icon-caches the installed
+        # desktop has no PerUserSeed, no icon store.index and blank
+        # Finder/Dock icons (measured 2026-12-10). Their inputs are
+        # harvested artifacts (hao src/cache/seeds); a kit missing them
+        # is incomplete, not ready.
+        for recipe in ("golden-gate-user-seed", "golden-gate-user-template",
+                       "golden-gate-font-registry", "golden-gate-icon-caches"):
+            if not list(hao_kit.glob(f"post/*{recipe}*")):
+                missing.append(f"hao-kit post/*{recipe}* "
+                               "(optional cache recipe skipped; harvest its "
+                               "artifact with hao src/cache/seeds and re-stage)")
+        optional = hao_kit / "optional.json"
+        if optional.is_file():
+            try:
+                skipped = json.loads(optional.read_text()).get("skipped", [])
+            except (OSError, ValueError):
+                skipped = ["<unreadable optional.json>"]
+            for name in skipped:
+                missing.append(f"hao-kit optional recipe skipped: {name}")
         if (hao_kit / "kit.json").is_file():
             staged += stage_tree(hao_kit, out / "hao-kit", args.link)
             print("hao-kit staged")
