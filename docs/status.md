@@ -460,3 +460,37 @@ IntelCommpage、hao-runtime payload 等) と Recovery 内 materialize 配線が�
 - patchはlaunchd overrideのみ。System配置・組立時fixup・
   再起動後維持は未実施。Tahoe未変更 (参照のみ)。
   Arch空き29GB、GG disk backup未削除。
+
+## 2026-12-11 壁紙黒の続報5 (呼出元全件 + helper実験、未解決)
+
+- spaceBecameFirst:onDisplay:の呼出元はDock全体で4箇所のみ、
+  すべてSpaces内: space削除2経路 (userSpace数>=2、削除対象が
+  firstだった場合のみ) とdisplay間移動 (source/targetのfirstが
+  変わった場合のみ)。初期化・display追加・space作成経路からの
+  呼出は無い。起動時に現在のfirstを通知する経路がDock側に無い。
+- WallpaperAgent側ではtakeAssertionとsetDisplaySpacesInfoは
+  別XPC・別イベント (tag 0 / tag 7)。displaySpacesInfoUpdateが
+  来てもassertionは付かない。Manager.initは実行され
+  displaySpacesInfoUpdateは届いているのにassertionが無いため、
+  GGではinitはassertionを取っていない。
+- QMP send-key ctrl+upでもMission Controlは開かず、Space構成
+  不変。CGEventPostと同様、Space追加UI経路は成立しない。
+- helper実験: Tahoeでarm64 Swift helperをbuildし
+  (Wallpaper.Managerを@_silgen_nameで直接呼出)、GGで
+  現在のspace/display UUIDでmakeFirstSpaceを実行。
+  dlopen/init/makeFirstSpaceとも成功 (throw無し) したが、
+  WallpaperAgentへの接続log自体が出ず、assertion無し、画素黒。
+  gui/501 launchd起動、root実行でも同じ。entitlement
+  com.apple.private.wallpaper付きad-hoc署名はhaoが
+  「claims entitlements hao cannot grant; embed it with
+  tools/hao-embed」で実行拒否。Manager初期化はentitlement
+  ゲートで無言に無効化されている可能性が高い。
+- 判別結果: makeFirstSpace単体呼出ではassertionは立たない
+  (少なくとも無entitlementではframeworkが接続自体しない)。
+  次手はentitledなDock自身にspaceBecameFirstを発火させる
+  patch (activate末尾 0x1000e34c8付近からobjc thunk
+  0x1000e4204呼出、NSString引数構築が課題)、または
+  hao-embedでentitlement付きhelperを埋め込むこと。
+- patchはlaunchd overrideのみ。System配置・組立時fixup・
+  再起動後維持は未実施。Tahoe未変更 (helper buildのみ)。
+  Arch空き29GB、GG disk backup未削除。
