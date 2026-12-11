@@ -1,0 +1,108 @@
+hao user-space signal resume: accept an AVX-512 mcontext on a CPU
+without AVX512BW when its opmask/zmm state is all zero, resuming it
+as an AVX mcontext (fx + ymm upper halves only).
+
+Measured on Golden Gate 27.2.1 (26B131) under QEMU
+Skylake-Client-noTSX-IBRS + x-avx512-xstate=on (reims-ctl adds the
+latter for the Zen 4 op-cache gain via RgfxGate): CPUID AVX512BW=0,
+yet xnu sizes signal mcontexts at the AVX-512 size (uc_mcsize
+0xa48) because the XSAVE components are enabled. resume_refused
+then returns RES_STATE for every fault, the resume goes through
+__sigreturn, and a sandbox profile that denies SYS_sigreturn
+(sharingd, WindowManager) turns the first probe fault
+(heap_guest_block -> hao_probe_read8) into _sigtramp's ud2:
+SIGILL crash loop, AirDrop/Handoff endpoints inactive
+(docs/status.md 2026-12-11).
+
+No EVEX instruction can run without AVX512F/BW in CPUID, so the
+k/zmm state of such a context is necessarily zero in practice;
+the patch checks it and still refuses (kernel return) when it is
+nonzero, since the bridge restore (kmovq/vinserti64x4) would #UD.
+
+Workaround verified instead on an isolated GoldenGate clone
+2026-12-12: x-avx512-xstate=off in the VM's cpu_flags keeps
+sharingd resident (runs=1, no crashes, endpoints active) across
+a guest restart, with the desktop rendering normally. That loses
+the Zen 4 gain, so this patch is the root fix. It is NOT yet
+built into libhao or deployed: the Golden Gate guest has no
+Command Line Tools, and rebuilding libhao needs a Tahoe-class
+build host plus the narrowret patches, System-volume deployment
+and bless. Apply on top of hao-runtime d25585f (independently of
+the narrowret/sdk26 patches; signals.c only), rebuild libhao,
+regenerate the payload, and do not reuse AOT caches generated
+with an older libhao bridge.
+
+diff --git a/src/signals.c b/src/signals.c
+index e396ac3..c63a83a 100644
+--- a/src/signals.c
++++ b/src/signals.c
+@@ -247,10 +247,17 @@ void hao_signals_init(void)
+  * reset sigreturn arms (act_set_ast_reset_pcs: objc_msgSend's cache scan,
+  * for one) cannot apply to a target rip in hao's own code (libhao, the code
+  * cache, Swift islands) or _sigtramp's entry (a stale fault), and any other
+- * rip returns through the kernel. So do a full-state (LDT) mcontext, an
+- * AVX-512 one on a CPU without AVX512BW, a code segment other than this
+- * thread's, a set trap flag and a target rsp that is not just above this
+- * handler's stack.
++ * rip returns through the kernel. So do a full-state (LDT) mcontext, a code
++ * segment other than this thread's, a set trap flag and a target rsp that
++ * is not just above this handler's stack. An AVX-512 mcontext on a CPU
++ * without AVX512BW resumes as an AVX one (fx + ymm upper halves only) when
++ * its opmask and zmm state is all zero: xnu sizes the mcontext from the
++ * XSAVE components it has enabled, which a hypervisor can widen past the
++ * CPUID feature bits (QEMU x-avx512-xstate=on on a Skylake-Client model:
++ * AVX512BW=0, yet uc_mcsize is the AVX-512 size), and no EVEX instruction
++ * can have produced nonzero k/zmm state on such a CPU. Nonzero state there
++ * still returns through the kernel, as the bridge's kmovq/vinserti64x4
++ * restore would #UD.
+  *
+  * Under Rosetta the x86 signal frame is not on the thread's stack and
+  * Rosetta's __sigreturn is not subject to the sandbox (measured: the WindowManager
+@@ -342,6 +349,22 @@ static bool res_hao_code(uint64_t rip)
+            hao_swiftmeta_is_island(rip);
+ }
+ 
++/* The opmask and zmm state of an AVX-512 mcontext is all zero, so resuming
++ * it as an AVX mcontext (vec 1) loses nothing. */
++static bool res_avx512_state_zero(const ucontext_t *uc)
++{
++    const _STRUCT_X86_AVX512_STATE64 *zs = &((const _STRUCT_MCONTEXT_AVX512_64 *)(const void *)uc->uc_mcontext)->__fs;
++    const uint64_t *k = &zs->__fpu_k0;
++    for (int i = 0; i < 8; i++)
++        if (k[i]) return false;
++    const uint8_t *z = (const uint8_t *)&zs->__fpu_zmmh0;
++    size_t n = __builtin_offsetof(_STRUCT_X86_AVX512_STATE64, __fpu_zmm31) + 64 -
++               __builtin_offsetof(_STRUCT_X86_AVX512_STATE64, __fpu_zmmh0);
++    for (size_t i = 0; i < n; i++)
++        if (z[i]) return false;
++    return true;
++}
++
+ /* 0, or why this context returns through the kernel */
+ static int resume_refused(const ucontext_t *uc, uint64_t here, int path)
+ {
+@@ -353,8 +376,8 @@ static int resume_refused(const ucontext_t *uc, uint64_t here, int path)
+     if (!uc || !uc->uc_mcontext) return RES_STATE;
+     if (uc->uc_onstack & 1) return RES_ONSTACK;
+     if (uc->uc_mcsize != sizeof(_STRUCT_MCONTEXT64) && uc->uc_mcsize != sizeof(_STRUCT_MCONTEXT_AVX64) &&
+-        !(uc->uc_mcsize == sizeof(_STRUCT_MCONTEXT_AVX512_64) && res_avx512bw))
+-        return RES_STATE;   /* the full (LDT) thread state */
++        !(uc->uc_mcsize == sizeof(_STRUCT_MCONTEXT_AVX512_64) && (res_avx512bw || res_avx512_state_zero(uc))))
++        return RES_STATE;   /* the full (LDT) thread state, or AVX-512 state this CPU cannot restore */
+     const _STRUCT_X86_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
+     if (ss->__cs != res_cs || (ss->__rflags & 0x100)) return RES_STATE;   /* TF */
+     /* stale: _sigtramp's entry (hao_sig_stale); give-up: the faulting instruction, to fault again; ehpers:
+@@ -418,7 +441,12 @@ static __attribute__((noinline)) void sig_resume(ucontext_t *uc, int path, int g
+     memcpy(&mxmask, b.fx + 28, 4);
+     mx &= mxmask ? mxmask : 0xFFBF;
+     memcpy(b.fx + 24, &mx, 4);
+-    b.vec = uc->uc_mcsize == sizeof(_STRUCT_MCONTEXT_AVX512_64) ? 2 : uc->uc_mcsize == sizeof(_STRUCT_MCONTEXT_AVX64) ? 1 : 0;
++    /* An AVX-512 mcontext without AVX512BW was admitted only with zero
++     * k/zmm state (resume_refused): resume it as AVX, as the bridge's
++     * kmovq/vinserti64x4 would #UD on this CPU. */
++    b.vec = uc->uc_mcsize == sizeof(_STRUCT_MCONTEXT_AVX512_64) && res_avx512bw
++                ? 2
++                : uc->uc_mcsize == sizeof(_STRUCT_MCONTEXT_AVX64) || uc->uc_mcsize == sizeof(_STRUCT_MCONTEXT_AVX512_64) ? 1 : 0;
+     if (b.vec) memcpy(b.ymmh, &fs->__fpu_ymmh0, sizeof b.ymmh);
+     if (b.vec == 2) {
+         const _STRUCT_X86_AVX512_STATE64 *zs = &((const _STRUCT_MCONTEXT_AVX512_64 *)(const void *)uc->uc_mcontext)->__fs;

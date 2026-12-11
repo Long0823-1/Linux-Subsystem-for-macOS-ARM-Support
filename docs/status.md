@@ -779,3 +779,75 @@ sandbox 適用後に probe fault が起きる他の経路 (UNKNOWN な private
 - 未検証: 実 hao-kit での kit 再生成と `complete=True`、cache 無し
   fresh install 通しでの壁紙・アイコン再現（fresh install 再検証で
   確認する）。
+
+## 2026-12-12 guest内reboot停滞・sharingd修正 (隔離clone実証)
+
+### 実験方法
+- 稼働中GoldenGateは止めず、QMP `drive-backup` (sync=full) で
+  disk/opencoreを `~/gg-reboot-exp-20261212/` へpoint-in-time複製し、
+  OVMF CODE/VARSコピーと合わせ隔離cloneとして起動した
+  (4CPU/8GiB、SSH 2224、別MAC、serial file、QMP screendump監視)。
+  GoldenGate/GoldenGate-2/Tahoe本体は無変更 (後述vm.tomlのみ)。
+- clone cold boot: SSH到達まで約90秒、デスクトップ描画
+  (screendump 1920x1080、sample unique 93) 確認。
+
+### guest内reboot
+- cloneで `osascript -e 'tell application "System Events" to restart'`
+  を4回実行し4回とも成功。黒画面 (screendump unique 3、画素黒) は
+  約80〜120秒続き、serialに BdsDxe→OpenCore→HANDOFF TO XNU が
+  毎回出て、SSH復帰はtriggerから約2分。x-avx512-xstate=off構成でも
+  1回成功 (上記4回のうち1回)。
+- つまりguest内restart自体は現構成で恒常的に壊れてはいない。
+  黒画面+SSH無応答が約2分続くのは正常範囲で、停滞判定は
+  少なくとも5分以上待ってからにすべき。
+- 2026-12-11 23:06の実機停滞 (`shutdown -r`、23:16 cold startで復旧)
+  のshutdown_stall spindumpをclone側で解析: sampling開始時点で
+  残プロセスは8件のみ、launchdは `system_override` kernel call内。
+  shutdown工程はほぼ完了しており、停滞はshutdown側ではなく
+  その後のreset/boot側。shutdown_stall報告自体は成功したclone
+  restartでも毎回生成される (2秒でsampling開始) ため、単独では
+  異常の証拠にならない。
+- 残る仮説: warm reset時のデバイス状態 (reims-vgpu/NVMe/xHCI) の
+  間欠的hang。過去の黒画面停滞 (変更後初回再起動で2回、次回正常)
+  とも整合するが、clone 4/4成功では再現せず真因未確定。
+  復旧は従来通り QMP quit + cold start (lsm stop/start) が確実。
+  LSMのrestart actionはstop/start方式のため影響なし。
+
+### sharingd
+- clone baseline (x-avx512-xstate=on): sharingd runs=3、
+  successive crashes=2 (実機と同じSIGILL loop)。
+- cloneを `,x-avx512-xstate=off` 追加で起動 (reims-ctlの
+  x-avx512-xstate=onより後ろのcpu_flags位置で上書き):
+  sharingd runs=1・crash 0・pid維持、endpoint
+  `com.apple.sharing.airdrop.service` /
+  `com.apple.sharing.handoff.advertising` / `.scanning` とも
+  active=1。guest restart後も runs=1・crash 0、デスクトップ描画
+  正常 (screendump unique 243)。候補(C)を実証。
+- x-avx512-xstateはreims-ctlがZen 4 op-cache利得 (RgfxGateが
+  thread毎にXCR0へAVX-512 componentを立てる) のため付けるもので、
+  Intel hostでの利得は未測定 (reims-vgpu qemu.rs)。Intelでは
+  外すのが正解。AMDでは利得とsharingdのトレードオフが残る。
+- 反映: GoldenGate/GoldenGate-2のvm.toml cpu_flagsへ
+  `x-avx512-xstate=off` を追加 (backup
+  `vm.toml.bak-20261212-xstate`)。次回cold startから有効で、
+  稼働中VMには影響なし。Tahoeは対象外 (native sharingd)。
+  LSM `goldengate-install.sh` はIntel hostの新規VMへ自動で
+  同flagを入れるよう修正。
+- 根治候補(A) hao-runtime修正を
+  `patches/hao-runtime-avx512-resume.patch` として追加:
+  AVX512BW無しでもk/zmm state全zeroならAVX mcontextとして
+  user-space resumeする。pristine hao-runtime d25585fへ
+  `git apply --check` 通過、logic抽出テスト合格。
+  libhao再build・System配置・blessは未実施 (GG guestにCLT無し、
+  Tahoe級build hostが必要)。これが入ればAMDでもxstateを
+  外さずにsharingdが常駐できる見込み (未検証)。
+- AirDrop/Handoff自体は依然不可: Wi-Fi/AWDL/Bluetooth実機が無い。
+  sharingd常駐は必要条件の1つが満たされただけ。
+
+### 未検証
+- 実GoldenGate/GoldenGate-2での次回cold start後のsharingd常駐
+  (cloneでは検証済み、実機は再起動待ち)。
+- hao patch入りlibhaoのbuild・配置・実機sharingd常駐。
+- reboot停滞の真因 (間欠的、cloneで再現せず)。
+- clone `~/gg-reboot-exp-20261212/` (約45GB) は実験用に保持中。
+  root空き圧迫のため削除判断待ち。
