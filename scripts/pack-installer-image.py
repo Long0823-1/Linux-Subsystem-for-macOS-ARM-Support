@@ -366,6 +366,12 @@ def main(argv=None):
                         part_file = tmp / f"part{i}"
                         part_file.write_bytes(chunk)
                         mcopy(kit_img, part_file, part_rel)
+                        # Free the staging chunk immediately: retaining
+                        # every part through final assembly costs the
+                        # full oversize total again beside kit.img and
+                        # the sparse output (2026-12-11 fresh pack ran
+                        # the root disk to 2.5 GiB free this way).
+                        part_file.unlink()
                         parts.append({"path": part_rel, "size": len(chunk),
                                       "sha256": hashlib.sha256(chunk).hexdigest()})
                         i += 1

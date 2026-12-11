@@ -227,7 +227,9 @@ class PackTest(unittest.TestCase):
         (esp / "EFI" / "OC").mkdir(parents=True)
         (esp / "EFI" / "BOOT").mkdir(parents=True)
         (esp / "EFI" / "OC" / "OpenCore.efi").write_bytes(b"OC" * 100)
-        (esp / "EFI" / "OC" / "config.plist").write_text("<plist/>")
+        # fixup_esp_config plistlib-loads this and setdefaults into it;
+        # a bare "<plist/>" loads as None, so write a real empty dict.
+        (esp / "EFI" / "OC" / "config.plist").write_bytes(plistlib.dumps({}))
         (esp / "EFI" / "BOOT" / "BOOTX64.EFI").write_bytes(b"OC" * 100)
         return esp
 
@@ -260,7 +262,9 @@ class PackTest(unittest.TestCase):
 
     def test_sparse_copy_preserves_bytes_and_holes(self):
         import io
-        data = b"A" * 100 + b"\x00" * 8192 + b"B" * 50 + b"\x00" * 4096
+        # Zero gap large enough that block allocation accounting
+        # (ext4 delayed alloc etc.) cannot mask the holes.
+        data = b"A" * 100 + b"\x00" * (1024 * 1024) + b"B" * 50 + b"\x00" * 4096
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "img"
             with open(out, "wb") as f:
@@ -289,6 +293,36 @@ class PackTest(unittest.TestCase):
                      "--allow-missing-recovery", "--split-oversize"]), 0)
             finally:
                 pack.FAT32_MAX, pack.SPLIT_SIZE = old_max, old_split
+
+    def test_split_parts_unlinked_after_mcopy(self):
+        # Staging chunks must not accumulate beside kit.img through
+        # final assembly: by the time split-manifest.json is copied
+        # (after every part), no part file may remain in the temp dir.
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = make_kit(tmp)
+            (kit / "inputs" / "big.bin").write_bytes(b"x" * (2 * 1024**2))
+            esp = self.make_esp(tmp)
+            out = Path(tmp) / "installer.img"
+            old_max, old_split = pack.FAT32_MAX, pack.SPLIT_SIZE
+            pack.FAT32_MAX, pack.SPLIT_SIZE = 1024**2, 700 * 1024
+            real_mcopy = pack.mcopy
+            parts_at_manifest = []
+
+            def recording_mcopy(part_img, src, dst):
+                if dst == "split-manifest.json":
+                    parts_at_manifest.append(
+                        sorted(p.name for p in Path(src).parent.glob("part*")))
+                return real_mcopy(part_img, src, dst)
+
+            pack.mcopy = recording_mcopy
+            try:
+                self.assertEqual(pack.main(
+                    ["--kit", str(kit), "--out", str(out), "--esp", str(esp),
+                     "--allow-missing-recovery", "--split-oversize"]), 0)
+            finally:
+                pack.mcopy = real_mcopy
+                pack.FAT32_MAX, pack.SPLIT_SIZE = old_max, old_split
+            self.assertEqual(parts_at_manifest, [[]])
 
 
 if __name__ == "__main__":
