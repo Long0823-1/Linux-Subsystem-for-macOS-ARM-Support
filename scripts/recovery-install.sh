@@ -573,7 +573,13 @@ mkdir -p "$DATA_MNT/Library/Application Support/LSM" "$DATA_MNT/Library/LaunchAg
     || fixup_fail "cannot create helper directories on the Data volume"
 rm -rf "$HELPER_DST"
 cp -R "$WPHELPER_APP" "$HELPER_DST" || fixup_fail "cannot install wphelper.app on the Data volume"
-chmod +x "$HELPER_DST/Contents/MacOS/wphelper" || fixup_fail "cannot chmod wphelper"
+# The kit copy can carry 0700 root-owned directories; after the
+# chown below the per-user LaunchAgent then cannot even traverse
+# the bundle and dies EX_CONFIG, leaving a black desktop (measured
+# 2026-12-11 on the fresh GoldenGate: wphelper spawn failed,
+# wallpaper black until chmod -R a+rX + bootstrap). Make the whole
+# bundle world-readable/executable, not just the binary.
+chmod -R a+rX "$HELPER_DST" || fixup_fail "cannot chmod wphelper.app"
 cp "$WPHELPER_PLIST" "$DATA_MNT/Library/LaunchAgents/local.wphelper.plist" \
     || fixup_fail "cannot install local.wphelper LaunchAgent"
 chmod 644 "$DATA_MNT/Library/LaunchAgents/local.wphelper.plist" \
