@@ -56,6 +56,21 @@ BASIC_GUID = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
 REPO = Path(__file__).resolve().parent.parent
 
 
+def sparse_copy(src, dst, block=8 * 1024**2):
+    """Copy src into dst at its current position, seeking over all-zero
+    blocks so the output image stays sparse (FAT free space is zeros).
+    The destination must already be truncated to its final size."""
+    zeros = b"\x00" * block
+    while True:
+        chunk = src.read(block)
+        if not chunk:
+            return
+        if chunk == zeros[:len(chunk)]:
+            dst.seek(len(chunk), 1)
+        else:
+            dst.write(chunk)
+
+
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -379,7 +394,8 @@ def main(argv=None):
             for (_, _, first, _), img in zip(partitions, [esp_img, rec_img, kit_img]):
                 f.seek(first * SECTOR)
                 with open(img, "rb") as src:
-                    shutil.copyfileobj(src, f, 8 * 1024**2)
+                    sparse_copy(src, f)
+                img.unlink()  # free staging space before the next partition
         print(f"image {out}: {total} bytes")
         for (guid, name, first, last), size in zip(partitions, sizes):
             listing = run(["mdir", "-i", f"{out}@@{first * SECTOR}", "::"]).splitlines()

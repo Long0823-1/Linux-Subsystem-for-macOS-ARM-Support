@@ -258,6 +258,20 @@ class PackTest(unittest.TestCase):
                                         "--esp", str(esp),
                                         "--allow-missing-recovery"]), 2)
 
+    def test_sparse_copy_preserves_bytes_and_holes(self):
+        import io
+        data = b"A" * 100 + b"\x00" * 8192 + b"B" * 50 + b"\x00" * 4096
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "img"
+            with open(out, "wb") as f:
+                f.truncate(len(data) + 1024)
+                f.seek(1024)
+                pack.sparse_copy(io.BytesIO(data), f, block=4096)
+            raw = out.read_bytes()
+            self.assertEqual(raw[:1024], b"\x00" * 1024)
+            self.assertEqual(raw[1024:], data)
+            self.assertLess(out.stat().st_blocks * 512, len(data))
+
     def test_oversize_refused_then_split(self):
         with tempfile.TemporaryDirectory() as tmp:
             kit = make_kit(tmp)
