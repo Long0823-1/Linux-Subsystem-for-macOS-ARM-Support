@@ -199,6 +199,117 @@ def stage_tree(src, dst, link=False):
     return out
 
 
+# The reims-vgpu post recipe (post/*-reims-vgpu-kexts) adds these
+# kexts to the OpenCore config, but the hao-opencore recipe that
+# validates that config (post/*-hao-opencore/src/config-reasons.json
+# + kext-provenance.json) is generated without them: a fresh assembly
+# then refuses its own config ("no reason recorded for
+# kext:Graft.kext" class of failure, measured 2026-12-11; the fresh
+# install only completed after hand-patching both JSONs in the host
+# kit and in the guest-local copy). Stage-time fix: after hao-kit is
+# staged, add the reason + provenance (per-file sha256 of the staged
+# guest set) for every reims kext present, in the staged copy only.
+REIMS_KEXT_REASONS = {
+    "Graft.kext":
+        "generic image only (reims-vgpu-kexts, pack gpu-reims-vgpu): "
+        "binds and routes the owned reims-graphics guest kexts into "
+        "the running System KC; loads before its consumers",
+    "ReimsGraphics.kext":
+        "generic image only (reims-vgpu-kexts, pack gpu-reims-vgpu): "
+        "IOFramebuffer/IOAccelerator/RgfxDeviceControl for the "
+        "reims-graphics PCI device (1234:5247); publishes the "
+        "reims-graphics Metal plugin",
+    "RgfxGate.kext":
+        "generic image only (reims-vgpu-kexts, pack gpu-reims-vgpu): "
+        "installs the reims-graphics Metal bundle under "
+        "/Library/GPUBundles at boot and admits it",
+}
+REIMS_KEXT_PROVENANCE = {
+    "kind": "reims-vgpu-prebuilt",
+    "source": "steelbrain/reims-vgpu guest/prebuilt (set.toml "
+              "sha256-pinned executables), staged as "
+              "reims_vgpu_guest_set",
+    "note": "generic image only (reims-vgpu-kexts, pack "
+            "gpu-reims-vgpu): byte-identical to the staged guest "
+            "set, whose executables apply.py checks against set.toml",
+}
+
+
+def write_json_replacing(path, data):
+    """Write JSON via a sibling temp file + rename, so a hardlinked
+    staged copy (--link) never modifies the source hao-kit."""
+    tmp = path.with_name(path.name + ".tmp-lsm-kit")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
+    os.replace(tmp, path)
+
+
+def patch_reims_kext_reasons(out, missing):
+    """Add config-reasons/kext-provenance entries for the reims-vgpu
+    kexts to the staged hao-kit copy. Returns the kext names whose
+    entries are present after patching; anything unpatchable gates
+    completeness via `missing` instead of failing silently in
+    Recovery."""
+    hao = out / "hao-kit"
+    if not hao.is_dir():
+        return []
+    setdirs = sorted(hao.glob(
+        "post/*reims-vgpu-kexts/inputs/reims_vgpu_guest_set"))
+    srcdirs = sorted(hao.glob("post/*hao-opencore/src"))
+    if not setdirs or not srcdirs:
+        missing.append(
+            "hao-kit reims-vgpu kext reasons "
+            "(post/*reims-vgpu-kexts/inputs/reims_vgpu_guest_set and "
+            "post/*hao-opencore/src must both be staged; without "
+            "them the hao-opencore recipe refuses the reims kexts "
+            "in its own config)")
+        return []
+    kexts = {}
+    for setdir in setdirs:
+        for kext in sorted(setdir.glob("*.kext")):
+            if kext.is_dir():
+                kexts[kext.name] = kext
+    if not kexts:
+        missing.append(
+            "hao-kit reims-vgpu kexts (guest set staged but holds "
+            "no .kext bundles)")
+        return []
+    done = []
+    for name, folder in sorted(kexts.items()):
+        if name not in REIMS_KEXT_REASONS:
+            missing.append(
+                f"hao-kit reims-vgpu kext {name} has no recorded "
+                "config reason (add it to REIMS_KEXT_REASONS in "
+                "scripts/build-installer-kit.py)")
+            continue
+        files = {}
+        for p in sorted(folder.rglob("*")):
+            if p.is_file():
+                files[p.relative_to(folder).as_posix()] = sha256(p)
+        for src in srcdirs:
+            for fname, key, value in (
+                    ("config-reasons.json", f"kext:{name}",
+                     REIMS_KEXT_REASONS[name]),
+                    ("kext-provenance.json", name,
+                     dict(REIMS_KEXT_PROVENANCE, files=files))):
+                path = src / fname
+                try:
+                    data = json.loads(path.read_text())
+                    if not isinstance(data, dict):
+                        raise ValueError("not a JSON object")
+                except (OSError, ValueError):
+                    missing.append(
+                        f"hao-kit {path.relative_to(out).as_posix()} "
+                        "unreadable (cannot record the reims-vgpu "
+                        "kext entries the hao-opencore recipe "
+                        "requires)")
+                    continue
+                if data.get(key) != value:
+                    data[key] = value
+                    write_json_replacing(path, data)
+        done.append(name)
+    return done
+
+
 def overlay_reims_pack(out):
     """Overlay packs/gpu-reims-vgpu into the staged hao-patcher subset so
     `patches.py plan sets/generic-reims.txt targets/generic.json
@@ -293,6 +404,7 @@ def main(argv=None):
         "skipped": [],
     }
     libhao_checked = []
+    reims_kext_reasons = []
 
     for e in manifest["inputs"]:
         if args.recovery_only and e["name"] not in RECOVERY_INPUTS:
@@ -426,6 +538,16 @@ def main(argv=None):
         if (hao_kit / "kit.json").is_file():
             staged += stage_tree(hao_kit, out / "hao-kit", args.link)
             print("hao-kit staged")
+            # The hao-opencore recipe validates its config against
+            # config-reasons/kext-provenance, which the generated
+            # kit lacks for the reims-vgpu kexts the neighbouring
+            # post recipe adds; record them in the staged copy
+            # (source hao-kit untouched, hardlinks broken by the
+            # rename-write) or gate completeness.
+            reims_kext_reasons = patch_reims_kext_reasons(out, missing)
+            if reims_kext_reasons:
+                print("hao-kit reims-vgpu kext reasons recorded: "
+                      + ", ".join(reims_kext_reasons))
     else:
         missing.append("hao-kit relocatable kit (--hao-kit not given; golden-run --stage-kit)")
 
@@ -531,6 +653,7 @@ def main(argv=None):
         "missing": missing,
         "optional_cache": optional_cache,
         "libhao_narrowret_checked": libhao_checked,
+        "reims_kext_reasons": reims_kext_reasons,
         "files": [
             {"path": p.relative_to(out).as_posix(), "size": p.stat().st_size, "sha256": sha256(p)}
             for p in sorted(staged)

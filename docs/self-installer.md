@@ -510,6 +510,18 @@ icon-caches patch.json再生成のうえstage-kit再実行すること。
 optional_cacheに理由付きで記録され、completeは他ゲートで決まる。
 docs/status.md「optional cacheゲート緩和」参照。）
 
+config-reasons/kext-provenance の reims kext 3件
+(Graft/ReimsGraphics/RgfxGate) は、2026-12-11 の fresh 組立でも
+host kit と guest 内 local への手修正が必要だった（生成 hao-kit の
+post/12-hao-opencore/src/*.json に無く、hao-opencore recipe が
+自 config を拒否）。恒久修正として build-installer-kit.py が
+hao-kit staging 後に staged copy へ自動追加する
+(patch_reims_kext_reasons: 理由文 + guest set 実ファイルの
+sha256 provenance、--link 時も rename-write で source 不変、
+未知 kext / recipe 欠落は complete ゲートで明示、kit.json の
+reims_kext_reasons に記録)。実 hao-kit に対して冪等・手修正と
+同値であることを確認済み。
+
 壁紙黒の原因分離 (2026-12-10 21:42-21:55 JST 実測、Tahoe 26.7.1 と比較):
 - 静止画 (Mac Blue.heic) を System Events で設定しても黒のまま。
   aerial/動画経路ではなく描画経路の問題。Index.plist を退避して

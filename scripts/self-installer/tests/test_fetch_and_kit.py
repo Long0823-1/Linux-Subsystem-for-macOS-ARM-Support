@@ -128,7 +128,9 @@ CACHE_RECIPES = ("golden-gate-user-seed", "golden-gate-user-template",
 class IconFixupGateTest(unittest.TestCase):
     def build(self, tmp, manifest_entries, cache_recipes=CACHE_RECIPES,
               optional_json=None, libhao_blobs=(GOOD_LIBHAO,),
-              extra_args=()):
+              extra_args=(), reims_kexts=("Graft.kext",
+                                          "ReimsGraphics.kext",
+                                          "RgfxGate.kext")):
         inputs = Path(tmp) / "inputs"; inputs.mkdir()
         hk = Path(tmp) / "hao-kit"
         (hk / "assembly-source").mkdir(parents=True)
@@ -146,6 +148,25 @@ class IconFixupGateTest(unittest.TestCase):
                 / "root" / "usr" / "lib" / "hao"
             d.mkdir(parents=True, exist_ok=True)
             (d / "libhao.dylib").write_bytes(blob)
+        if reims_kexts is not None:
+            # Real hao-kit shape: the reims-vgpu post recipe stages
+            # the guest set, the hao-opencore recipe validates its
+            # config against config-reasons/kext-provenance -- which
+            # are generated WITHOUT the reims entries.
+            guest_set = (hk / "post" / "11-reims-vgpu-kexts" / "inputs"
+                         / "reims_vgpu_guest_set")
+            for name in reims_kexts:
+                exe = guest_set / name / "Contents" / "MacOS" / name[:-5]
+                exe.parent.mkdir(parents=True)
+                exe.write_bytes(b"exe-" + name.encode())
+                (guest_set / name / "Contents" / "Info.plist") \
+                    .write_text("<plist/>")
+            src = hk / "post" / "12-hao-opencore" / "src"
+            src.mkdir(parents=True)
+            (src / "config-reasons.json").write_text(
+                json.dumps({"kext:Lilu.kext": "generic"}))
+            (src / "kext-provenance.json").write_text(
+                json.dumps({"Lilu.kext": {"kind": "prebuilt"}}))
         (hk / "kit.json").write_text("{}")
         (hk / "assembly-source" / "golden-assemble.sh").write_text("#!/bin/sh\n")
         (hk / "py-x86_64" / "bin" / "python3.12").write_text("x")
@@ -297,6 +318,66 @@ class OptionalCacheGateTest(unittest.TestCase):
             self.assertTrue(bad, data["missing"])
             self.assertTrue(all("01-hao-runtime" in m for m in bad), bad)
             self.assertEqual(len(data["libhao_narrowret_checked"]), 2)
+
+
+class ReimsKextReasonsTest(unittest.TestCase):
+    build = IconFixupGateTest.build
+
+    def test_reims_entries_recorded_in_staged_copy_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # --link: staged JSONs start as hardlinks into the
+            # source hao-kit; patching must not modify the source.
+            data = self.build(tmp, FULL_EMBED, extra_args=("--link",))
+            self.assertEqual(sorted(data["reims_kext_reasons"]),
+                             ["Graft.kext", "ReimsGraphics.kext",
+                              "RgfxGate.kext"])
+            self.assertFalse(any("reims-vgpu kext" in m
+                                 for m in data["missing"]),
+                             data["missing"])
+            src = (Path(tmp) / "kit" / "hao-kit" / "post"
+                   / "12-hao-opencore" / "src")
+            reasons = json.loads((src / "config-reasons.json")
+                                 .read_text())
+            prov = json.loads((src / "kext-provenance.json")
+                              .read_text())
+            self.assertEqual(reasons["kext:Lilu.kext"], "generic")
+            for name in ("Graft.kext", "ReimsGraphics.kext",
+                         "RgfxGate.kext"):
+                self.assertIn("reims-vgpu", reasons[f"kext:{name}"])
+                entry = prov[name]
+                self.assertEqual(entry["kind"], "reims-vgpu-prebuilt")
+                exe = f"Contents/MacOS/{name[:-5]}"
+                self.assertEqual(
+                    entry["files"][exe],
+                    hashlib.sha256(b"exe-" + name.encode()).hexdigest())
+                self.assertIn("Contents/Info.plist", entry["files"])
+            # Source hao-kit untouched despite --link.
+            orig = (Path(tmp) / "hao-kit" / "post"
+                    / "12-hao-opencore" / "src")
+            self.assertNotIn(
+                "kext:Graft.kext",
+                json.loads((orig / "config-reasons.json").read_text()))
+            self.assertNotIn(
+                "Graft.kext",
+                json.loads((orig / "kext-provenance.json").read_text()))
+
+    def test_unknown_reims_kext_gates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(
+                tmp, FULL_EMBED,
+                reims_kexts=("Graft.kext", "Mystery.kext"))
+            self.assertTrue(any("Mystery.kext" in m
+                                for m in data["missing"]),
+                            data["missing"])
+            self.assertEqual(data["reims_kext_reasons"], ["Graft.kext"])
+
+    def test_missing_reims_recipe_gates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(tmp, FULL_EMBED, reims_kexts=None)
+            self.assertTrue(any("reims-vgpu kext reasons" in m
+                                for m in data["missing"]),
+                            data["missing"])
+            self.assertEqual(data["reims_kext_reasons"], [])
 
 
 class NarrowretGateTest(unittest.TestCase):
