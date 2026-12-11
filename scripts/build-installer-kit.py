@@ -382,8 +382,17 @@ def main(argv=None):
         if optional.is_file():
             try:
                 skipped = json.loads(optional.read_text()).get("skipped", [])
-                if not isinstance(skipped, list):
-                    raise ValueError("optional.json skipped is not a list")
+                # Real hao-kit optional.json records skipped as a dict
+                # {recipe: {"group": ..., "reason": ...}}; older/synthetic
+                # kits use a plain list of recipe names. Accept both and
+                # normalize to names (the dict reasons stay in the staged
+                # hao-kit/optional.json itself).
+                if isinstance(skipped, dict):
+                    skipped = list(skipped)
+                if (not isinstance(skipped, list)
+                        or not all(isinstance(n, str) for n in skipped)):
+                    raise ValueError(
+                        "optional.json skipped is not a list or dict")
             except (OSError, ValueError):
                 optional_cache["optional_json_skipped"] = "<unreadable>"
                 missing.append("hao-kit optional.json unreadable "

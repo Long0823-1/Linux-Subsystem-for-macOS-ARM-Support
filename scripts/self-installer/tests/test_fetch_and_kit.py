@@ -206,6 +206,35 @@ class OptionalCacheGateTest(unittest.TestCase):
             self.assertFalse(data["complete"])
             self.assertTrue(data["missing"])
 
+    def test_cache_skipped_dict_shape_is_recorded_not_gating(self):
+        # Real hao-kit optional.json: skipped is a dict
+        # {recipe: {"group": ..., "reason": ...}}, not a list.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(
+                tmp, FULL_EMBED, cache_recipes=(),
+                optional_json=json.dumps({
+                    "ran": {}, "skip_optional": [],
+                    "skipped": {name: {"group": "caches",
+                                       "reason": "row absent"}
+                                for name in CACHE_RECIPES}}))
+            self.assertFalse(any("cache" in m or "optional" in m
+                                 for m in data["missing"]), data["missing"])
+            oc = data["optional_cache"]
+            self.assertEqual(sorted(oc["skipped"]), sorted(CACHE_RECIPES))
+            self.assertEqual(sorted(oc["optional_json_skipped"]),
+                             sorted(CACHE_RECIPES))
+        # An unknown recipe in dict shape still gates.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(
+                tmp, FULL_EMBED, cache_recipes=(),
+                optional_json=json.dumps({"skipped": {
+                    "golden-gate-icon-caches": {"group": "caches"},
+                    "some-other-recipe": {"group": "other"}}}))
+            self.assertTrue(any("some-other-recipe" in m
+                                for m in data["missing"]), data["missing"])
+            self.assertFalse(any("icon-caches" in m
+                                 for m in data["missing"]), data["missing"])
+
     def test_cache_present_records_no_skip(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = self.build(tmp, FULL_EMBED,
