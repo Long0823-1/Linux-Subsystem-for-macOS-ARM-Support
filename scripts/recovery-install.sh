@@ -473,7 +473,10 @@ patch_binary() {
     "$PYBIN" "$2" "$4" "$5" || fixup_fail "$1 patch/re-sign/rebind refused (above)"
     # Write in place: same inode, mode and owner as the assembled binary.
     cat "$5" > "$3" || fixup_fail "cannot write $3"
-    cmp -s "$5" "$3" || fixup_fail "written $1 differs from patched copy"
+    # Tahoe Recovery has no cmp(1) (measured 2026-12-12: the fixup
+    # aborted here with "cmp: command not found" after patching
+    # iconservicesagent in place); compare with the kit Python.
+    "$PYBIN" -c 'import sys; sys.exit(open(sys.argv[1], "rb").read() != open(sys.argv[2], "rb").read())' "$5" "$3" || fixup_fail "written $1 differs from patched copy"
     echo "$1 fixup: patched in place"
 }
 invalidate_aot() {
@@ -607,3 +610,6 @@ echo "wallpaper/icon fixups: patched binaries + helper blessed as the boot snaps
 
 echo "assembly finished. Set the startup disk to the new System volume and reboot"
 echo "through the target disk's OpenCore ESP (golden-image.py exported it)."
+# Machine-readable completion marker for the LSM boot driver, which
+# greps install.log for RESULT rc=0 + FIXUP_DONE.
+echo "FIXUP_DONE"
