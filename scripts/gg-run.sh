@@ -26,8 +26,15 @@ case "$inst" in
 esac
 diskutil eraseDisk JHFS+ GGWORK "$WORKDISK" || exit 1
 ls /Volumes
+ACCOUNT_ARG=""
+if [ -f /Volumes/LSMPAYLOAD/lsm-offline-setup.sh ]; then
+  ACCOUNT_ARG="--account-payload /Volumes/LSMPAYLOAD"
+  echo "account payload: /Volumes/LSMPAYLOAD"
+fi
+# shellcheck disable=SC2086
 nohup sh /Volumes/GGKIT/scripts/recovery-install.sh --kit /Volumes/GGKIT \
   --target-disk "$TARGET" --work /Volumes/GGWORK/gg-local \
+  $ACCOUNT_ARG \
   --execute --i-understand-this-erases-the-target \
   > /Volumes/GGWORK/install.log 2>&1 &
 echo "install started pid $! target=$TARGET"

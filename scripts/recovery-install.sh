@@ -51,12 +51,14 @@ WORK=""
 EXECUTE=0
 CONFIRM=0
 RESUME=""
+ACCOUNT_PAYLOAD=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --kit) KIT="$2"; shift 2 ;;
         --target-disk) TARGET_DISK="$2"; shift 2 ;;
         --work) WORK="$2"; shift 2 ;;
         --resume) RESUME="$2"; shift 2 ;;
+        --account-payload) ACCOUNT_PAYLOAD="$2"; shift 2 ;;
         --execute) EXECUTE=1; shift ;;
         --i-understand-this-erases-the-target) CONFIRM=1; shift ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -353,6 +355,14 @@ done
     echo "Rebuild the kit with build-installer-kit.py --wphelper-app." >&2
     echo "Stopping before any write to /dev/$TARGET_DISK." >&2
     exit 3; }
+if [ -n "$ACCOUNT_PAYLOAD" ]; then
+    for f in settings password kcpassword authorized_keys lsm-offline-setup.sh; do
+        [ -f "$ACCOUNT_PAYLOAD/$f" ] || {
+            echo "account payload is missing $f: $ACCOUNT_PAYLOAD" >&2
+            echo "Stopping before any write to /dev/$TARGET_DISK." >&2
+            exit 3; }
+    done
+fi
 for tool in "$DISKUTIL" "$BLESS" "$MOUNT" "${GG_CODESIGN:-codesign}"; do
     command -v "$tool" >/dev/null 2>&1 || {
         echo "required Recovery tool not found: $tool" >&2
@@ -594,6 +604,24 @@ if [ "${GG_RECOVERY_INSTALL_TEST:-}" != "1" ]; then
         || fixup_fail "cannot chown local.wphelper LaunchAgent"
 fi
 echo "wphelper LaunchAgent installed on the Data volume"
+if [ -n "$ACCOUNT_PAYLOAD" ]; then
+    # User-chosen account (Manager/CLI), created offline on the target
+    # Data volume with the same script Tahoe fresh install uses:
+    # account/display name/password, Setup Assistant skip, auto-login,
+    # SSH key, guest agent. Password stays in the payload volume only.
+    echo "== account setup: offline user creation =="
+    if LSM_OFFLINE_DATA_VOLUME="$DATA_MNT" \
+       LSM_OFFLINE_SYSTEM_VOLUME="$SYS_MNT" \
+       sh "$ACCOUNT_PAYLOAD/lsm-offline-setup.sh" "$ACCOUNT_PAYLOAD" \
+       > "$WORK/account.log" 2>&1; then
+        echo "ACCOUNT_RC:0"
+        tail -5 "$WORK/account.log" || true
+    else
+        echo "ACCOUNT_RC:1"
+        tail -20 "$WORK/account.log" >&2 || true
+        fixup_fail "account setup failed (see account.log above)"
+    fi
+fi
 # Intel bless refuses snapshot options without --bootefi (golden-image.py
 # snapshot_command); the OCLP form also finds Preboot itself.
 case "$(uname -m)" in
