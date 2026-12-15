@@ -182,11 +182,23 @@ def fixup_esp_config(tree):
             if vals["csr-active-config"] != want:
                 vals["csr-active-config"] = want; changed.append("csr=0x803")
         if "boot-args" in vals:
+            # Only amfi_get_out_of_my_way=1 is required by the
+            # recovery-install.sh gate. amfi_force_policy=8 must NOT
+            # be added (and is stripped if the source ESP has it):
+            # the assembled target inherits this config, and on the
+            # installed system the token makes AMFI count CS_RESTRICT
+            # programs as restricted, so dyld refuses
+            # @executable_path expansion and Chrome's renderer helper
+            # dies at launch (libaperitif.dylib, measured 2026-12-15).
             args = vals["boot-args"]
-            for need in ("amfi_get_out_of_my_way=1", "amfi_force_policy=8"):
-                if need not in args:
-                    args = (args + " " + need).strip()
-                    changed.append(need)
+            kept = [t for t in args.split()
+                    if not t.startswith("amfi_force_policy=")]
+            if kept != args.split():
+                changed.append("amfi_force_policy removed")
+            args = " ".join(kept)
+            if "amfi_get_out_of_my_way=1" not in args:
+                args = (args + " amfi_get_out_of_my_way=1").strip()
+                changed.append("amfi_get_out_of_my_way=1")
             vals["boot-args"] = args
     for entry in cfg.get("Kernel", {}).get("Add", []):
         if not isinstance(entry, dict):
