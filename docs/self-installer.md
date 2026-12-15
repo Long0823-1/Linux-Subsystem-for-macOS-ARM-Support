@@ -463,7 +463,7 @@ Unsupported" で picker へ戻っていたこと（OpenCore ログで確定）�
 `DmgLoading=Any` で GGRECOVERY (dmg) が起動する。
 pack-installer-image.py は pack する ESP コピーへ自動で
 DmgLoading=Any、csr-active-config=0x803、boot-args へ
-amfi_get_out_of_my_way=1 / amfi_force_policy=8 を入れる
+amfi_get_out_of_my_way=1 を入れ、amfi_force_policy は除去する（組立targetへ継承されるとChrome Rendererがdyld @executable_path拒否で即死するため。target ESP fixupでも除去）
 （recovery-install.sh --execute の環境ゲート条件。元 ESP は不変）。
 QEMU 側は q35,sata=off（AHCI 有効だと AbortCommands スパム）、
 isa-applesmc、NVMe 接続、usb-kbd/usb-tablet で monitor sendkey

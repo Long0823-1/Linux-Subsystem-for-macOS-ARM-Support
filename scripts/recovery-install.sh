@@ -383,7 +383,7 @@ set -- sh "$HAOKIT/assembly-source/golden-assemble.sh" "$HAOKIT" "$LOCAL" \
 # Measured 2026-12-10: with that pair enabled the first boot spins in
 # the kernel after launchd dyld ignition (hao never starts); disabling
 # it (plus DummyPowerManagement) boots to Setup Assistant/desktop.
-echo "== ESP fixup: disable AICPM pair, DummyPowerManagement =="
+echo "== ESP fixup: disable AICPM pair, DummyPowerManagement, strip amfi_force_policy =="
 ESP_PART=$("$DISKUTIL" list -plist "/dev/$TARGET_DISK" | "$PYBIN" -c '
 import plistlib, sys
 d = plistlib.loads(sys.stdin.buffer.read())
@@ -410,6 +410,25 @@ for entry in cfg.get("Kernel", {}).get("Add", []):
             "AppleIntelCPUPowerManagementClient.kext") and entry.get("Enabled"):
         entry["Enabled"] = False
         changed.append(entry["BundlePath"] + " disabled")
+# The installed system must not inherit amfi_force_policy=*: it makes
+# AMFI count CS_RESTRICT programs as restricted, so dyld refuses
+# @executable_path expansion and Chrome's renderer dies at launch
+# (libaperitif.dylib, measured 2026-12-15). Strip it on the target
+# ESP itself (not only the extracted opencore.qcow2 copy), and list
+# boot-args in NVRAM>Delete so a stale NVRAM value cannot revive it.
+for guid, vals in cfg.get("NVRAM", {}).get("Add", {}).items():
+    if not isinstance(vals, dict) or not isinstance(vals.get("boot-args"), str):
+        continue
+    kept = [t for t in vals["boot-args"].split()
+            if not t.startswith("amfi_force_policy=")]
+    if kept != vals["boot-args"].split():
+        vals["boot-args"] = " ".join(kept)
+        changed.append("amfi_force_policy removed")
+    delete = cfg.setdefault("NVRAM", {}).setdefault("Delete", {})
+    lst = delete.setdefault(guid, [])
+    if "boot-args" not in lst:
+        lst.append("boot-args")
+        changed.append("NVRAM Delete boot-args")
 emulate = cfg.setdefault("Kernel", {}).setdefault("Emulate", {})
 if emulate.get("DummyPowerManagement") is not True:
     emulate["DummyPowerManagement"] = True
