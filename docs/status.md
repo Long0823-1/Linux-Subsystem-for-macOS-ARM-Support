@@ -851,3 +851,27 @@ sandbox 適用後に probe fault が起きる他の経路 (UNKNOWN な private
 - reboot停滞の真因 (間欠的、cloneで再現せず)。
 - clone `~/gg-reboot-exp-20261212/` (約45GB) は実験用に保持中。
   root空き圧迫のため削除判断待ち。
+
+## 2026-12-15 kit protocol 2（account作成をData unmount前へ）
+
+- `recovery-install.sh`（3c69493）は組立fixup中、Data/System
+  ボリュームがまだマウントされている間に
+  `/Volumes/LSMPAYLOAD/lsm-offline-setup.sh` を実行し
+  `ACCOUNT_RC:0/1` を出す。unmountはその後。`gg-run.sh` は
+  LSMPAYLOAD検出時に `--account-payload` を渡す。これが
+  kit protocol 2。
+- 2026-12-12 packのinstaller像はprotocol 2以前のスクリプト
+  （ACCOUNT処理なし）を内蔵していたため、2026-12-14の新規
+  GoldenGateは組立後にaccount作成がDataボリューム未発見で
+  失敗した（ACCOUNT_RC:2）。
+- 2026-12-15、像のGGKITパーティション内
+  `scripts/recovery-install.sh` / `gg-run.sh`（root+scripts）を
+  現行版へ差し替え、`kit.json` の該当sha256/sizeと
+  `kit_protocol: 2` / `account_before_unmount: true` を更新。
+  LSM側 `goldengate-kit-check.py --write-manifest` でsidecar
+  manifestを記録し、freshness gate通過を確認。
+- 全面再pack（fetch-inputs→hao-kit staging→
+  build-installer-kit.py --recovery-only→
+  pack-installer-image.py --split-oversize）でも同じprotocol 2
+  スクリプトが入る。差し替え時はkit.jsonのhash整合が必須
+  （recovery-install.shが全ファイルsha256検証する）。
