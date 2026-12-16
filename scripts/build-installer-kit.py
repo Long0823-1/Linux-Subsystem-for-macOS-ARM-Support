@@ -379,6 +379,11 @@ def main(argv=None):
                          "universal, Wallpaper.framework linked, ad-hoc signed with "
                          "scripts/wallpaper/wphelper.entitlements) to stage for the "
                          "post-assembly wallpaper helper LaunchAgent")
+    ap.add_argument("--hao-runtime-commit", default="",
+                    help="hao-runtime commit the payload was built from "
+                         "(recorded in kit.json; LSM compares it with "
+                         "upstream HEAD at install time and refuses a "
+                         "kit built from an older hao-runtime)")
     ap.add_argument("--recovery-only", action="store_true",
                     help="stage only what recovery-install.sh --execute reads (cpython tar, "
                          "self-built/prelinked, hao-patcher subset, packs, scripts, hao-kit); "
@@ -642,7 +647,17 @@ def main(argv=None):
                 f"{agent}; the post-assembly fixup rebinds its hao stub)")
 
     staged = sorted(set(staged))
+    hao_commit = (args.hao_runtime_commit
+                  or __import__("os").environ.get(
+                      "LSM_GG_HAO_RUNTIME_COMMIT", ""))
+    if not hao_commit:
+        missing.append(
+            "hao-runtime commit not recorded (--hao-runtime-commit "
+            "<sha> of the hao-runtime the payload was built from; "
+            "without it LSM cannot check hao-runtime freshness and "
+            "refuses the kit at install time)")
     kit = {
+        "hao_runtime_commit": hao_commit or None,
         "format": 1,
         "golden_build": manifest.get("golden_build"),
         "donor_build": manifest.get("donor_build"),
