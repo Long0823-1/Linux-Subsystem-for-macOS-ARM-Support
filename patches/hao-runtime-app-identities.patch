@@ -1,0 +1,428 @@
+Third-party app identity bridge + guest ld64.lld linking (Phase 1,
+docs/arm64-app-identity.md).
+
+1. src/idlist.c / include/hao/idlist.h: a third identity list,
+   /Library/Application Support/LSM/hao-app-identities, written only by
+   the LSM privileged preparer. Rows are tab-separated with provenance
+   (bundle id, signing identifier, team id, entitlements/profile
+   sha256, hao-runtime commit, generation); the reader validates the
+   path (.app under /Applications or /Users/<user>/Applications), every
+   field's charset, no chains and no duplicates, under the same
+   root-ownership / no-group-write / no-symlink / no-ACL rules as the
+   image lists. Precedence is image > installed > app, so an app row
+   can never shadow an Apple row. hao_codeid_decide itself is
+   unchanged: on errSecCSReqFailed it evaluates the caller's
+   requirement against the reference arm slice (cdhash-checked), which
+   is what makes the original Developer ID designated requirement --
+   and therefore TCC csreq matching -- hold for the stub. Because
+   src/trust.c reads the same list, a listed app stub also runs in the
+   guarded tier (HAO_* switches ignored).
+2. tools/hao-embed: --ld64-lld PATH (or HAO_LD64_LLD) links stubs by
+   running ld64.lld directly with ld64 flags, for the guest toolchain
+   (no clang, no SDK). libSystem comes from libSystem.tbd in the stub
+   build directory when present, else an install-name-only tbd plus
+   dynamic lookup. The clang route is unchanged when unset.
+3. tests/tools/codeid.sh: app-row cases (accepted paths, rejected
+   path/provenance/duplicates, image-row precedence).
+
+Apply on top of hao-runtime HEAD + hao-runtime-sdk26-compat.patch +
+narrowret patches, then rebuild (libhao, libhao_codeid.a, hao-stub,
+front/stub.o), regenerate the payload and the Security.framework
+codeid carrier, and rebuild the guest toolchain
+(scripts/arm64-app-identity/build-guest-toolchain.py). The kit gate
+refuses a payload/toolchain whose libhao lacks the app-registry
+reader or whose hao-runtime commit differs from the kit's.
+
+diff --git a/include/hao/idlist.h b/include/hao/idlist.h
+index eeedbae..231aefe 100644
+--- a/include/hao/idlist.h
++++ b/include/hao/idlist.h
+@@ -9,9 +9,19 @@
+  * and one in /Library/Application Support/hao, for Apple's developer tools installed after the image:
+  *   installed-identities  tools/hao-prepare-installed: each embedded program's stub -> its Apple
+  *                      arm64 slice, for paths in /Applications/Xcode*.app or under /Library/Developer
+- *                      only. Its rows never replace or remove an image row.
+- * One row per line ('#' comments):
++ *                      only. Its rows never replace or remove an image row;
++ * and one in /Library/Application Support/LSM, for third-party applications prepared after the image:
++ *   hao-app-identities  the LSM privileged preparer: each embedded executable's stub -> the
++ *                      Developer ID / Mac App Store arm64 slice it was made from, for paths in an
++ *                      .app under /Applications or /Users/<user>/Applications only. Its rows never
++ *                      replace or remove an image or installed row.
++ * One row per line ('#' comments). Image and installed rows:
+  *   <observed cdhash, 40 hex>  <reference cdhash, 40 hex>  <arch>  <reference path>
++ * App rows are tab-separated and carry the preparer's provenance, which the reader validates
++ * syntactically (the requirement itself is still evaluated against the reference slice):
++ *   <stub cdhash>\t<reference cdhash>\t<arch>\t<absolute executable path>\t<bundle id>\t
++ *   <signing identifier>\t<team id or ->\t<entitlements sha256>\t<provisioning profile sha256 or ->\t
++ *   <hao-runtime commit>\t<generation>
+  * observed: the cdhash the kernel reports for the running code. reference: the cdhash of the
+  * Apple-signed slice `arch` (arm64e, arm64, x86_64, ...) of the file at `path` (relative to the
+  * System root, may contain spaces), whose signature answers for it.
+@@ -33,6 +43,7 @@ typedef struct {
+     char arch[16];
+     const char *path;             /* absolute; kept for the process */
+     bool installed;               /* from installed-identities */
++    bool app;                     /* from hao-app-identities (third-party app) */
+ } hao_idrow;
+ 
+ /* The row for a running or static code's cdhash, or NULL. */
+@@ -41,7 +52,7 @@ const hao_idrow *hao_idlist_find(const uint8_t cdhash[20]);
+ #ifdef HAO_TEST_SWITCHES
+ /* Tests: read the lists from dir instead of /usr/lib/hao, where the owner may be the
+  * current user. Call before the first hao_idlist_find. */
+-void hao_idlist_use_dir_for_test(const char *dir);   /* installed-identities: dir/installed */
++void hao_idlist_use_dir_for_test(const char *dir);   /* installed: dir/installed; app: dir/app */
+ /* Tests: installed rows name paths under root (+ /Applications/Xcode*.app/, /Library/Developer/). */
+ void hao_idlist_installed_root_for_test(const char *root);
+ #endif
+diff --git a/src/idlist.c b/src/idlist.c
+index 2793a72..c356cf9 100644
+--- a/src/idlist.c
++++ b/src/idlist.c
+@@ -15,9 +15,10 @@
+ 
+ #define SYS_DIR "/usr/lib/hao"
+ #define INSTALLED_DIR "/Library/Application Support/hao"
++#define APP_DIR "/Library/Application Support/LSM"
+ static const char *const names[] = {"stub-identities", "native-identities"};
+ 
+-static char dir[1024] = SYS_DIR, idir[1024] = INSTALLED_DIR;
++static char dir[1024] = SYS_DIR, idir[1024] = INSTALLED_DIR, adir[1024] = APP_DIR;
+ static char iroot[1024];                  /* the installed rows' roots are under this ("": /) */
+ static uid_t owner = 0;                   /* root; the test hook allows the current user */
+ static hao_idrow *rows;
+@@ -31,6 +32,7 @@ void hao_idlist_use_dir_for_test(const char *d)
+ {
+     snprintf(dir, sizeof dir, "%s", d);
+     snprintf(idir, sizeof idir, "%s/installed", d);
++    snprintf(adir, sizeof adir, "%s/app", d);
+     owner = getuid();
+ }
+ void hao_idlist_installed_root_for_test(const char *root)
+@@ -122,19 +124,111 @@ static bool installed_path(const char *path)
+     return slash && slash - (path + 14) >= 9 && !memcmp(slash - 4, ".app", 4) && slash[1] != 0;
+ }
+ 
++/* Third-party app rows (hao-app-identities): tab-separated, with provenance.
++ * The path must name an executable inside an .app under /Applications or
++ * /Users/<user>/Applications; every field is charset-checked so a row can
++ * never smuggle a second row, a relative path or a chain. The reference
++ * slice's own signature remains the authority for requirement evaluation. */
++static bool field_ok(const char *p, const char *e, size_t max, bool dash_ok)
++{
++    if (p == e || (size_t)(e - p) > max) return false;
++    if (dash_ok && e - p == 1 && p[0] == '-') return true;
++    for (; p < e; p++) {
++        char c = *p;
++        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++              (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'))
++            return false;
++    }
++    return true;
++}
++static bool hex_ok(const char *p, const char *e, size_t n, bool dash_ok)
++{
++    if (dash_ok && e - p == 1 && p[0] == '-') return true;
++    if ((size_t)(e - p) != n) return false;
++    for (; p < e; p++) if (hexv(*p) < 0) return false;
++    return true;
++}
++static bool app_path(const char *path)
++{
++    size_t r = strlen(iroot);
++    if (strncmp(path, iroot, r) || strstr(path, "/./") || strstr(path, "//") ||
++        strchr(path, '\t') || strstr(path, "/../"))
++        return false;
++    path += r;
++    const char *rest = NULL;
++    if (!strncmp(path, "/Applications/", 14)) rest = path + 14;
++    else if (!strncmp(path, "/Users/", 7)) {
++        const char *slash = strchr(path + 7, '/');
++        if (!slash || slash == path + 7 ||
++            strncmp(slash, "/Applications/", 14)) return false;
++        rest = slash + 14;
++    } else return false;
++    /* A <Name>.app component at any depth under the allowed root
++     * (/Applications/Utilities/Foo.app/...), then a member after it. */
++    if (rest[strlen(rest) - 1] == '/') return false;
++    for (const char *c = rest; *c; c++) {
++        if (*c != '/') continue;
++        const char *comp = c;
++        while (comp > rest && comp[-1] != '/') comp--;
++        if (c - comp > 4 && !memcmp(c - 4, ".app", 4) && c[1] != 0)
++            return true;
++    }
++    return false;
++}
++static bool parse_app_row(const char *p, const char *e, hao_idrow *r, char path[PATH_MAX_ROW])
++{
++    while (e > p && (e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) e--;
++    const char *f[11];
++    size_t n = 0;
++    f[n++] = p;
++    for (const char *q = p; q < e; q++)
++        if (*q == '\t') { if (n == 11) return false; f[n++] = q + 1; }
++    if (n != 11) return false;
++    const char *end[11];
++    for (int k = 0; k < 11; k++) end[k] = k < 10 ? f[k + 1] - 1 : e;
++    if (end[0] - f[0] != 40 || end[1] - f[1] != 40 ||
++        !hex20(f[0], end[0], r->observed) || !hex20(f[1], end[1], r->reference) ||
++        memcmp(r->observed, r->reference, 20) == 0)
++        return false;
++    if (!(end[2] - f[2] == 5 && !memcmp(f[2], "arm64", 5)) &&
++        !(end[2] - f[2] == 6 && !memcmp(f[2], "arm64e", 6)))
++        return false;
++    memcpy(r->arch, f[2], (size_t)(end[2] - f[2]));
++    r->arch[end[2] - f[2]] = 0;
++    if (f[3] == end[3] || f[3][0] != '/' || (size_t)(end[3] - f[3]) + 1 > PATH_MAX_ROW)
++        return false;
++    memcpy(path, f[3], (size_t)(end[3] - f[3]));
++    path[end[3] - f[3]] = 0;
++    if (!app_path(path)) return false;
++    if (!field_ok(f[4], end[4], 255, true) ||    /* bundle id */
++        !field_ok(f[5], end[5], 255, true) ||    /* signing identifier */
++        !field_ok(f[6], end[6], 64, true) ||     /* team id */
++        !hex_ok(f[7], end[7], 64, true) ||       /* entitlements sha256 */
++        !hex_ok(f[8], end[8], 64, true) ||       /* provisioning profile sha256 */
++        !(hex_ok(f[9], end[9], 40, true) || hex_ok(f[9], end[9], 64, false)))
++        return false;                            /* hao-runtime commit */
++    if (f[10] == end[10] || end[10] - f[10] > 10) return false;
++    for (const char *q = f[10]; q < end[10]; q++)
++        if (*q < '0' || *q > '9') return false;  /* generation */
++    return true;
++}
++
+ /* The rows read so far. Counting (v NULL): n rows and used path bytes only. Filling: into v[cap]
+  * and pool[pcap], sized by a count of the same files: a file that grew since stops at the room left. */
+ typedef struct { hao_idrow *v; size_t n, cap; char *pool; size_t used, pcap; } rowset;
+ 
+-static void add_row(rowset *s, const char *p, const char *e, bool installed)
++static void add_row(rowset *s, const char *p, const char *e, int kind)
+ {
+     hao_idrow r;
+     char path[PATH_MAX_ROW];
+-    if (p == e || *p == '#' || !parse_row(p, e, &r, path) || (installed && !installed_path(path))) return;
++    bool ok = kind == 2 ? parse_app_row(p, e, &r, path)
++                        : parse_row(p, e, &r, path) && (kind != 1 || installed_path(path));
++    if (p == e || *p == '#' || !ok) return;
+     size_t len = strlen(path) + 1;
+     if (s->v) {
+         if (s->n == s->cap || len > s->pcap - s->used) return;
+-        r.installed = installed;
++        r.installed = kind == 1;
++        r.app = kind == 2;
+         r.path = memcpy(s->pool + s->used, path, len);
+         s->v[s->n] = r;
+     }
+@@ -143,7 +237,7 @@ static void add_row(rowset *s, const char *p, const char *e, bool installed)
+ }
+ 
+ /* Line by line through a small buffer: a list is read into memory only as the rows it keeps. */
+-static void read_list(const char *d, const char *name, bool installed, rowset *s)
++static void read_list(const char *d, const char *name, int kind, rowset *s)
+ {
+     char path[sizeof dir + 64];
+     snprintf(path, sizeof path, "%s/%s", d, name);
+@@ -164,11 +258,11 @@ static void read_list(const char *d, const char *name, bool installed, rowset *s
+             have += end ? 0 : (size_t)k;
+             const char *p = buf, *e = buf + have;
+             for (const char *nl; (nl = memchr(p, '\n', (size_t)(e - p))); p = nl + 1) {
+-                if (!skip) add_row(s, p, nl, installed);
++                if (!skip) add_row(s, p, nl, kind);
+                 skip = false;
+             }
+             if (end) {
+-                if (!skip && p < e) add_row(s, p, e, installed);
++                if (!skip && p < e) add_row(s, p, e, kind);
+                 break;
+             }
+             have = (size_t)(e - p);
+@@ -182,19 +276,24 @@ static void read_list(const char *d, const char *name, bool installed, rowset *s
+ static void read_lists(rowset *s)
+ {
+     if (dir_safe(dir))
+-        for (size_t k = 0; k < sizeof names / sizeof *names; k++) read_list(dir, names[k], false, s);
+-    if (dir_safe(idir)) read_list(idir, "installed-identities", true, s);
++        for (size_t k = 0; k < sizeof names / sizeof *names; k++) read_list(dir, names[k], 0, s);
++    if (dir_safe(idir)) read_list(idir, "installed-identities", 1, s);
++    if (dir_safe(adir)) read_list(adir, "hao-app-identities", 2, s);
+ }
+ 
+ static int cmp(const void *a, const void *b) { return memcmp(a, b, 20); }
+ 
+-/* an image row (stub-identities, native-identities) for cdhash h, among v[0..n) sorted */
+-static bool image_row(const hao_idrow *v, size_t n, const uint8_t h[20])
++static int row_kind(const hao_idrow *r) { return r->app ? 2 : r->installed ? 1 : 0; }
++
++/* a row of a kind above `kind` for cdhash h, among v[0..n) sorted: image
++ * rows outrank installed rows, which outrank app rows; a lower row never
++ * changes or removes a higher row's answer. */
++static bool higher_row(const hao_idrow *v, size_t n, const uint8_t h[20], int kind)
+ {
+     const hao_idrow *r = bsearch(h, v, n, sizeof *v, cmp);
+     if (!r) return false;
+-    for (const hao_idrow *q = r; q >= v && !memcmp(q->observed, h, 20); q--) if (!q->installed) return true;
+-    for (const hao_idrow *q = r + 1; q < v + n && !memcmp(q->observed, h, 20); q++) if (!q->installed) return true;
++    for (const hao_idrow *q = r; q >= v && !memcmp(q->observed, h, 20); q--) if (row_kind(q) < kind) return true;
++    for (const hao_idrow *q = r + 1; q < v + n && !memcmp(q->observed, h, 20); q++) if (row_kind(q) < kind) return true;
+     return false;
+ }
+ 
+@@ -211,16 +310,16 @@ static void load(void)
+     size_t n = s.n;
+     if (!n) { free(v); free(s.pool); return; }
+     qsort(v, n, sizeof *v, cmp);
+-    /* no chains: drop a row whose reference is some row's observed cdhash. An observed cdhash with an
+-     * image row keeps only that: an installed row never changes or removes the image's answer. Otherwise
+-     * an observed cdhash with two rows of a kind gets neither. */
++    /* no chains: drop a row whose reference is some row's observed cdhash. An observed cdhash keeps
++     * only its highest kind (image, then installed, then app): a lower row never changes or removes
++     * a higher row's answer. Otherwise an observed cdhash with two rows of a kind gets neither. */
+     size_t w = 0;
+     for (size_t k = 0; k < n; k++) {
+         if (bsearch(v[k].reference, v, n, sizeof *v, cmp)) continue;
+-        if (v[k].installed && image_row(v, n, v[k].observed)) continue;
++        if (row_kind(&v[k]) && higher_row(v, n, v[k].observed, row_kind(&v[k]))) continue;
+         bool dup = false;
+-        for (size_t j = k; j-- > 0 && !memcmp(v[j].observed, v[k].observed, 20);) dup |= v[j].installed == v[k].installed;
+-        for (size_t j = k + 1; j < n && !memcmp(v[j].observed, v[k].observed, 20); j++) dup |= v[j].installed == v[k].installed;
++        for (size_t j = k; j-- > 0 && !memcmp(v[j].observed, v[k].observed, 20);) dup |= row_kind(&v[j]) == row_kind(&v[k]);
++        for (size_t j = k + 1; j < n && !memcmp(v[j].observed, v[k].observed, 20); j++) dup |= row_kind(&v[j]) == row_kind(&v[k]);
+         if (dup) continue;
+         v[w++] = v[k];
+     }
+diff --git a/tests/tools/codeid.sh b/tests/tools/codeid.sh
+index 2f4182a..918143e 100755
+--- a/tests/tools/codeid.sh
++++ b/tests/tools/codeid.sh
+@@ -73,6 +73,25 @@ $S_TRUE  $R_TRUE  arm64e  $rel/true.emb$cr
+ $(filler 1500 5000)
+ " "$(filler 700 20000)
+ $O_TRUE  $X_TRUE  x86_64  usr/bin/true"
++# hao-app-identities: third-party app rows (tab-separated, with provenance)
++mkdir -p "dev/Applications/Example.app/Contents/MacOS" "dev/Users/u/Applications/Example.app/Contents/MacOS" "dev/Applications/NotAnApp"
++for d in "dev/Applications/Example.app/Contents/MacOS" "dev/Users/u/Applications/Example.app/Contents/MacOS" "dev/Applications/NotAnApp"; do cp true.emb "$d/true.emb"; done
++app_row() { printf '%s\t%s\tarm64e\t%s\tcom.example.true\tcom.example.true\tTEAMID1234\t%s\t-\t%s\t1\n' "$1" "$2" "$3" "$(printf 'a%.0s' $(seq 64))" "$(printf 'b%.0s' $(seq 40))"; }
++appreg() { # DIR APP_ROWS [IMAGE_STUB_ROWS]
++    lists "$1" "${3:-}" ""
++    mkdir -p "$1/app" && chmod 755 "$1/app"
++    printf '# test\n%s' "$2" >"$1/app/hao-app-identities"; chmod 644 "$1/app/hao-app-identities"
++}
++appreg Aapp "$(app_row "$S_TRUE" "$R_TRUE" "/$rel/dev/Applications/Example.app/Contents/MacOS/true.emb")"
++appreg Auser "$(app_row "$S_TRUE" "$R_TRUE" "/$rel/dev/Users/u/Applications/Example.app/Contents/MacOS/true.emb")"
++mkdir -p "dev/Applications/Utilities/Example.app/Contents/MacOS" && cp true.emb "dev/Applications/Utilities/Example.app/Contents/MacOS/true.emb"
++appreg Anested "$(app_row "$S_TRUE" "$R_TRUE" "/$rel/dev/Applications/Utilities/Example.app/Contents/MacOS/true.emb")"
++appreg Anotapp "$(app_row "$S_TRUE" "$R_TRUE" "/$rel/dev/Applications/NotAnApp/true.emb")"
++appreg Abadmeta "$(app_row "$S_TRUE" "$R_TRUE" "/$rel/dev/Applications/Example.app/Contents/MacOS/true.emb" | sed 's/TEAMID1234/bad team!/')"
++appreg Adup "$(app_row "$S_TRUE" "$R_TRUE" "/$rel/dev/Applications/Example.app/Contents/MacOS/true.emb")
++$(app_row "$S_TRUE" "$R_TRUE" "/$rel/dev/Users/u/Applications/Example.app/Contents/MacOS/true.emb")"
++appreg Ashadow "$(app_row "$S_TRUE" "$R_TRUE" "/$rel/dev/Applications/Example.app/Contents/MacOS/true.emb")" "$S_TRUE  0000000000000000000000000000000000000000  arm64e  $rel/true.emb
++"
+ # installed-identities: reference copies under the test root's developer paths
+ mkdir -p dev/Library/Developer/bin "dev/Applications/Xcode-t.app/Contents" dev/Applications/Other.app dev/usr/bin
+ for d in dev/Library/Developer/bin "dev/Applications/Xcode-t.app/Contents" dev/Applications/Other.app dev/usr/bin; do cp true.emb "$d/true.emb"; done
+@@ -125,6 +144,13 @@ expect "installed: a system path is not read" "$no" "$OUT/Iusr" static true.emb
+ expect "installed: a dot component is not read" "$no" "$OUT/Idot" static true.emb x86_64 "$AA"
+ expect "installed: an image row for the stub keeps its (wrong) answer" "$no" "$OUT/Ishadow" static true.emb x86_64 "$AA"
+ expect "installed: a wrong installed row leaves the image row's answer" "$ok" "$OUT/Ikeep" static true.emb x86_64 "$AA"
++expect "app: a stub in /Applications/Example.app" "$ok" "$OUT/Aapp" static true.emb x86_64 "$AA"
++expect "app: a stub in ~/Applications/Example.app" "$ok" "$OUT/Auser" static true.emb x86_64 "$AA"
++expect "app: a stub in /Applications/Utilities/Example.app" "$ok" "$OUT/Anested" static true.emb x86_64 "$AA"
++expect "app: a path outside an .app is not read" "$no" "$OUT/Anotapp" static true.emb x86_64 "$AA"
++expect "app: a row with bad provenance is not read" "$no" "$OUT/Abadmeta" static true.emb x86_64 "$AA"
++expect "app: duplicate app rows get neither" "$no" "$OUT/Adup" static true.emb x86_64 "$AA"
++expect "app: an image row for the stub keeps its (wrong) answer" "$no" "$OUT/Ashadow" static true.emb x86_64 "$AA"
+ unset CODEID_INSTALLED_ROOT
+ 
+ # a running stub (hao runs /bin/sleep's arm64e slice)
+diff --git a/tools/hao-embed b/tools/hao-embed
+index 5f682f7..d021927 100755
+--- a/tools/hao-embed
++++ b/tools/hao-embed
+@@ -1018,6 +1018,9 @@ def tbd_for(path, name, cur, compat):
+ # program file's sha256; --skeletons fills them from the program instead of running ld, which gives the
+ # same bytes, so a Mac without Apple's ld for the stub's deployment target can still embed.
+ SKELETONS = {"save": None, "use": None}
++# Direct ld64.lld linking (guest toolchain: no clang, no SDK). Set by
++# --ld64-lld or HAO_LD64_LLD; None keeps the clang-driver route.
++LD64_LLD = os.environ.get("HAO_LD64_LLD") or None
+ 
+ 
+ def skeleton_key(data):
+@@ -1090,29 +1093,46 @@ def relink_stub(sections, work, build, stub, host_test=False, links=(), uuid_of=
+     ARM (the program's arm slice) the stub gets that slice's __PAGEZERO size
+     and then its load-time identity (apply_identity)."""
+     obj = os.path.join(build, "front", "stub.o")
+-    args = ["clang", "-arch", "x86_64", "-mmacosx-version-min=" + macho_minos(obj), obj, "-L" + build, "-lhao", "-lhao_identity"]
++    lld = LD64_LLD
++    # ld64.lld takes ld64's own flags: no -Wl, wrapping, no clang driver
++    # flags; the deployment target is -platform_version. libSystem comes
++    # from the toolchain's libSystem.tbd when present (its exports are the
++    # stub object's undefined symbols), else an install-name-only tbd plus
++    # dynamic lookup, so no SDK is needed either way.
++    wl = (lambda *a: list(a)) if lld else (lambda *a: ["-Wl," + ",".join(a)])
++    if lld:
++        minos = macho_minos(obj)
++        args = [lld, "-arch", "x86_64", "-platform_version", "macos", minos, minos,
++                obj, "-L" + build, "-lhao", "-lhao_identity"]
++    else:
++        args = ["clang", "-arch", "x86_64", "-mmacosx-version-min=" + macho_minos(obj), obj, "-L" + build, "-lhao", "-lhao_identity"]
+     for k, (kind, name, cur, compat) in enumerate(links):
+-        if name == LIBSYSTEM and kind == "load":
++        if name == LIBSYSTEM and kind == "load" and not lld:
+             args.append("-lSystem")   # the SDK's: the stub's code binds to it (apply_identity sets the versions)
+             continue
++        if name == LIBSYSTEM and kind == "load" and os.path.isfile(os.path.join(build, "libSystem.tbd")):
++            args.append(os.path.join(build, "libSystem.tbd"))
++            continue
+         t = os.path.join(work, "dep%d.tbd" % k)
+         tbd_for(t, name, cur, compat)
+-        args += ["-Wl,-weak_library," + t] if kind == "weak" else [t]
++        args += wl("-weak_library", t) if kind == "weak" else [t]
++        if name == LIBSYSTEM and kind == "load":
++            args += ["-undefined", "dynamic_lookup"]
+     own_rpaths = [r for r in macho_rpaths(stub) if r != build] + ([build] if host_test else [])
+-    args += ["-Wl,-no_adhoc_codesign"] + ["-Wl,-rpath," + r for r in own_rpaths]
++    args += wl("-no_adhoc_codesign") + [x for r in own_rpaths for x in wl("-rpath", r)]
+     if arm is not None:
+-        args += ["-Wl,-headerpad,0x%x" % identity_room(arm), "-Wl,-pagezero_size,0x%x" % pagezero_size(arm)]
++        args += wl("-headerpad", "0x%x" % identity_room(arm)) + wl("-pagezero_size", "0x%x" % pagezero_size(arm))
+     prots = {}
+     for k, ((seg, name), (blob, maxprot, initprot)) in enumerate(sorted(sections.items())):
+         path = os.path.join(work, "sect%d" % k)
+         with open(path, "wb") as f:
+             f.write(blob)
+-        args += ["-Wl,-sectcreate,%s,%s,%s" % (seg, name, path)]
++        args += wl("-sectcreate", seg, name, path)
+         if seg != "__TEXT":
+             prots[seg] = (maxprot, initprot)
+     letters = lambda p: "".join(c for b, c in ((1, "r"), (2, "w"), (4, "x")) if p & b) or "-"
+     for seg, (maxprot, initprot) in sorted(prots.items()):
+-        args += ["-Wl,-segprot,%s,%s,%s" % (seg, letters(maxprot), letters(initprot))]
++        args += wl("-segprot", seg, letters(maxprot), letters(initprot))
+     out = os.path.join(work, "stub-relinked")
+     if key is not None and SKELETONS["use"]:
+         fill_skeleton(sections, key, out)
+@@ -1496,6 +1516,10 @@ def write_like(dst, data, like, in_place=False, target=None):
+ def main():
+     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+     ap.add_argument("--stub", default=DEFAULT_STUB)
++    ap.add_argument("--ld64-lld", metavar="PATH", default=None,
++                    help="link stubs by running this ld64.lld directly instead of the clang driver "
++                         "(guest toolchain without clang/SDK; also HAO_LD64_LLD). A libSystem.tbd in "
++                         "the stub build directory is used for libSystem when present")
+     ap.add_argument("--host-test", action="store_true",
+                     help="keep only public entitlements and add an rpath to the stub's build directory "
+                          "(for running on an AMFI-enforcing development host)")
+@@ -1536,6 +1560,10 @@ def main():
+                     help="fill the skeletons in DIR from each program instead of running ld")
+     ap.add_argument("programs", nargs="*")
+     a = ap.parse_args()
++    global LD64_LLD
++    LD64_LLD = a.ld64_lld or LD64_LLD
++    if LD64_LLD and not os.path.isfile(LD64_LLD):
++        sys.exit(f"hao-embed: no ld64.lld at {LD64_LLD}")
+     try:
+         SKELETONS["save"], SKELETONS["use"] = OutDir(a.save_skeletons) if a.save_skeletons else None, a.skeletons
+     except (OSError, RuntimeError) as e:

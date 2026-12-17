@@ -29,10 +29,15 @@ A newer hao-runtime exists. Do not install with the old pinned one.
 Update path:
   1. Build the new hao-runtime in a Tahoe guest (apply patches/
      hao-runtime-*.patch as needed; see docs/hao-runtime-payload.md).
-  2. Regenerate the hao payload (tools/hao-image-payload) and the
-     hao-kit (golden-run --stage-kit).
-  3. build-installer-kit.py --recovery-only \\
-       --hao-runtime-commit $HEAD ...
+  2. Regenerate the hao payload (tools/hao-image-payload, with
+     patches/hao-runtime-app-identities.patch applied so libhao and
+     the Security.framework codeid carrier read the app registry)
+     and the hao-kit (golden-run --stage-kit).
+  3. Rebuild the guest arm64-app toolchain from the same commit
+     (scripts/arm64-app-identity/build-guest-toolchain.py) and stage
+     the kit: build-installer-kit.py --recovery-only \\
+       --hao-runtime-commit $HEAD --arm64-toolchain <dir> ...
+     (docs/arm64-app-identity.md).
   4. pack-installer-image.py --split-oversize, then record the
      manifest: goldengate-kit-check.py --write-manifest \\
        --hao-runtime-commit $HEAD

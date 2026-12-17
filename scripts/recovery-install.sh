@@ -33,7 +33,9 @@
 #      patches on the target System volume (RW mount, re-sign, hao stub
 #      cdhash rebind), libhao narrowret verification, stale AOT cache
 #      invalidation, entitled wphelper.app + LaunchAgent installed on
-#      the Data volume, bless --create-snapshot. Any failure stops
+#      the Data volume, arm64-app guest toolchain + identity registry
+#      skeleton installed on Data (install-guest-toolchain.sh; no-op
+#      without /usr/libexec/hao), bless --create-snapshot. Any failure stops
 #      explicitly; the ESP fixup runs first so a later failure cannot
 #      undo it.
 # The target disk is never guessed: --target-disk diskN is required for
@@ -175,7 +177,8 @@ cat <<'EOF'
    target System/Data volumes RW-mounted, iconservicesagent/Dock/
    WallpaperAgent patched (re-signed, hao stub cdhash rebound), libhao
    narrowret entries verified, stale AOT caches invalidated, wphelper
-   LaunchAgent installed on Data, bless --create-snapshot
+   LaunchAgent installed on Data, arm64-app toolchain + registry
+   installed on Data, bless --create-snapshot
 EOF
 
 if [ "$EXECUTE" -eq 0 ]; then
@@ -223,6 +226,8 @@ DOCK_FIXUP="${GG_DOCK_FIXUP:-$KIT/scripts/fixup-dock.py}"
 WALLPAPER_FIXUP="${GG_WALLPAPER_FIXUP:-$KIT/scripts/fixup-wallpaperagent.py}"
 WPHELPER_APP="${GG_WPHELPER_APP:-$KIT/scripts/wphelper.app}"
 WPHELPER_PLIST="${GG_WPHELPER_PLIST:-$KIT/scripts/local.wphelper.plist}"
+ARM64_TOOLCHAIN="${GG_ARM64_TOOLCHAIN:-$KIT/arm64-toolchain}"
+ARM64_INSTALL="${GG_ARM64_INSTALL:-$KIT/scripts/install-guest-toolchain.sh}"
 
 # Step 2: kit Python.
 PYTAR=""
@@ -343,7 +348,7 @@ fi
 # is erased: discovering a missing fixup script or codesign afterwards
 # would leave an assembled system with placeholder icons and no way to
 # patch it in this run.
-for fixup in "$ICON_FIXUP" "$DOCK_FIXUP" "$WALLPAPER_FIXUP" "$WPHELPER_PLIST"; do
+for fixup in "$ICON_FIXUP" "$DOCK_FIXUP" "$WALLPAPER_FIXUP" "$WPHELPER_PLIST" "$ARM64_INSTALL"; do
     [ -f "$fixup" ] || {
         echo "kit is missing post-assembly fixup file: $fixup" >&2
         echo "Rebuild the kit (build-installer-kit.py stages them)." >&2
@@ -355,6 +360,11 @@ done
     echo "Rebuild the kit with build-installer-kit.py --wphelper-app." >&2
     echo "Stopping before any write to /dev/$TARGET_DISK." >&2
     exit 3; }
+[ -f "$ARM64_TOOLCHAIN/toolchain.json" ] || {
+    echo "kit has no arm64-toolchain/toolchain.json (guest hao-embed toolchain)"
+    echo "Rebuild the kit with build-installer-kit.py --arm64-toolchain."
+    echo "Stopping before any write to /dev/$TARGET_DISK."
+    exit 3; } >&2
 if [ -n "$ACCOUNT_PAYLOAD" ]; then
     for f in settings password kcpassword authorized_keys lsm-offline-setup.sh; do
         [ -f "$ACCOUNT_PAYLOAD/$f" ] || {
@@ -623,6 +633,17 @@ if [ "${GG_RECOVERY_INSTALL_TEST:-}" != "1" ]; then
         || fixup_fail "cannot chown local.wphelper LaunchAgent"
 fi
 echo "wphelper LaunchAgent installed on the Data volume"
+# Arm64-app identity prerequisites: guest toolchain (hao-embed, stub
+# inputs, ld64.lld, Python -- guest python/clang/ld are CLT shims and
+# hao-stub/stub.o are not in the image) plus the root-owned registry
+# skeleton the Security.framework bridge reads. The installer is a
+# no-op without /usr/libexec/hao (Tahoe) and never overwrites an
+# existing registry.
+echo "== arm64-app toolchain: install on Data volume =="
+sh "$ARM64_INSTALL" --toolchain "$ARM64_TOOLCHAIN" \
+    --data-volume "$DATA_MNT" --system-volume "$SYS_MNT" \
+    --python "$PYBIN" \
+    || fixup_fail "arm64-app toolchain install failed (above)"
 if [ -n "$ACCOUNT_PAYLOAD" ]; then
     # User-chosen account (Manager/CLI), created offline on the target
     # Data volume with the same script Tahoe fresh install uses:

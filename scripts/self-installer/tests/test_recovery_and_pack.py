@@ -98,6 +98,22 @@ def make_kit(tmp, with_hao_kit=True):
     (helper / "wphelper").chmod(0o755)
     shutil.copy(REPO / "scripts" / "wallpaper" / "wphelper-Info.plist",
                 kit / "scripts" / "wphelper.app" / "Contents" / "Info.plist")
+    # arm64-app guest toolchain (minimal synthetic) + installer
+    tc = kit / "arm64-toolchain"
+    (tc / "bin").mkdir(parents=True)
+    (tc / "build" / "front").mkdir(parents=True)
+    tc_files = []
+    for rel in ("hao-embed", "bin/ld64.lld", "bin/lld", "bin/clang",
+                "build/hao-stub", "build/front/stub.o"):
+        p = tc / rel
+        p.write_text("synthetic " + rel + "\n"); p.chmod(0o755)
+        tc_files.append({"path": rel, "size": p.stat().st_size,
+                         "sha256": sha256(p.read_bytes())})
+    (tc / "toolchain.json").write_text(json.dumps({
+        "format": 1, "hao_runtime_commit": "d" * 40, "files": tc_files}))
+    shutil.copy(REPO / "scripts" / "arm64-app-identity"
+                / "install-guest-toolchain.sh",
+                kit / "scripts" / "install-guest-toolchain.sh")
     staged = [p for p in sorted(kit.rglob("*")) if p.is_file()]
     kit_json = {
         "format": 1, "golden_build": "26B131", "donor_build": "25G342",
@@ -112,6 +128,7 @@ def make_kit(tmp, with_hao_kit=True):
 
 def run_recovery(kit, tmp, *extra, **env_extra):
     env = dict(os.environ, GG_RECOVERY_INSTALL_TEST="1",
+               LSM_ARM64_TEST="1",
                GG_TEST_RECORD=str(Path(tmp) / "record.txt"),
                **mock_env(tmp), **env_extra)
     return subprocess.run(
@@ -154,6 +171,10 @@ class RecoveryExecuteTest(unittest.TestCase):
                              / "wphelper.app/Contents/MacOS/wphelper").is_file())
             self.assertTrue((data / "Library/LaunchAgents"
                              / "local.wphelper.plist").is_file())
+            lsm_dir = data / "Library/Application Support/LSM"
+            self.assertTrue((lsm_dir / "arm64-toolchain" / "hao-embed").is_file())
+            self.assertTrue((lsm_dir / "hao-app-identities").is_file())
+            self.assertTrue((lsm_dir / "arm64-identity-policy.json").is_file())
             self.assertTrue((Path(tmp) / "work/system-rw/usr/lib/hao"
                              / "aot.bak-narrowret-20261211/stale").is_file())
             self.assertEqual(list((Path(tmp) / "work/system-rw/usr/lib/hao/aot").iterdir()), [])
@@ -553,6 +574,9 @@ else:
         dest = mnt / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(os.environ[env], dest)
+    hao = mnt / "usr/libexec/hao"
+    hao.parent.mkdir(parents=True, exist_ok=True)
+    hao.write_text("hao")
     stale = mnt / "usr/lib/hao/aot"
     stale.mkdir(parents=True, exist_ok=True)
     (stale / "stale").write_text("stale")

@@ -20,6 +20,10 @@ KIT_DIR layout:
   hao-kit/         hao relocatable kit from golden-run --stage-kit, when
                    --hao-kit is given; recovery-install.sh --execute runs
                    its assembly-source/golden-assemble.sh onto the target
+  arm64-toolchain/ guest hao-embed toolchain (scripts/arm64-app-identity/
+                   build-guest-toolchain.py), when --arm64-toolchain is
+                   given; recovery-install.sh installs it on the target
+                   Data volume with the identity registry skeleton
   packs/           gpu-reims-vgpu pack from this repo
   scripts/         recovery-install.sh + fetch-inputs.py + inputs.json
   kit.json         manifest: every staged file with sha256, missing list
@@ -150,6 +154,34 @@ OPTIONAL_CACHE_REASON = (
 
 def is_optional_cache_recipe(name):
     return any(tok in str(name) for tok in OPTIONAL_CACHE_TOKENS)
+
+
+# App-identity bridge markers (patches/hao-runtime-app-identities.patch):
+# libhao (trust.c) and libhao_codeid.a (Security.framework carrier) must
+# carry the hao-app-identities registry reader, or third-party app stubs
+# get no requirement bridge and TCC csreq matching fails. A payload built
+# without the patch must not look complete.
+APP_IDENTITY_MARKERS = (b"/Library/Application Support/LSM",
+                        b"hao-app-identities")
+ARM64_TOOLCHAIN_REQUIRED = (
+    "toolchain.json", "hao-embed", "hao_codesig.py", "hao_fat.py",
+    "hao_macho.py", "hao_root.py", "stub_identity_gate.py",
+    "build/hao-stub", "build/front/stub.o", "build/libhao.dylib",
+    "build/libhao_identity.dylib", "build/libhao_codeid.a",
+    "build/libSystem.tbd", "sdk/libSystem.tbd",
+    "bin/ld64.lld", "bin/lld", "bin/clang", "python.tar.gz",
+    "registry.py")
+
+
+def check_libhao_app_identity(path, label, missing):
+    blob = path.read_bytes()
+    for marker in APP_IDENTITY_MARKERS:
+        if marker not in blob:
+            missing.append(
+                f"{label} app-identity registry reader "
+                f"({marker.decode()} absent; rebuild hao-runtime with "
+                "patches/hao-runtime-app-identities.patch and "
+                "regenerate the payload + codeid carrier)")
 
 
 def check_libhao_narrowret(path, label, missing):
@@ -384,6 +416,11 @@ def main(argv=None):
                          "(recorded in kit.json; LSM compares it with "
                          "upstream HEAD at install time and refuses a "
                          "kit built from an older hao-runtime)")
+    ap.add_argument("--arm64-toolchain", default="",
+                    help="guest arm64-app toolchain dir "
+                         "(scripts/arm64-app-identity/build-guest-toolchain.py "
+                         "output) to stage as arm64-toolchain/; its "
+                         "hao_runtime_commit must equal --hao-runtime-commit")
     ap.add_argument("--recovery-only", action="store_true",
                     help="stage only what recovery-install.sh --execute reads (cpython tar, "
                          "self-built/prelinked, hao-patcher subset, packs, scripts, hao-kit); "
@@ -540,6 +577,7 @@ def main(argv=None):
             rel = libhao.relative_to(hao_kit).as_posix()
             libhao_checked.append(f"hao-kit/{rel}")
             check_libhao_narrowret(libhao, f"hao-kit {rel}", missing)
+            check_libhao_app_identity(libhao, f"hao-kit {rel}", missing)
         if (hao_kit / "kit.json").is_file():
             staged += stage_tree(hao_kit, out / "hao-kit", args.link)
             print("hao-kit staged")
@@ -646,6 +684,69 @@ def main(argv=None):
                 "(hooks/*/inputs/hao_runtime/embed/manifest.json must list "
                 f"{agent}; the post-assembly fixup rebinds its hao stub)")
 
+    # Guest arm64-app toolchain: hao-embed + stub inputs + ld64.lld +
+    # Python, installed on the target Data volume by
+    # recovery-install.sh (install-guest-toolchain.sh). Without it a
+    # fresh GoldenGate cannot prepare arm64-only apps (guest python/
+    # clang/ld are CLT shims; hao-stub/stub.o are not in the image),
+    # so a kit without it is incomplete, never silently ready.
+    arm64_toolchain = None
+    if args.arm64_toolchain:
+        tc = Path(args.arm64_toolchain).expanduser()
+        manifest_path = tc / "toolchain.json"
+        try:
+            tc_manifest = json.loads(manifest_path.read_text())
+        except (OSError, ValueError):
+            tc_manifest = None
+            missing.append("arm64-toolchain toolchain.json unreadable "
+                           "(rebuild with scripts/arm64-app-identity/"
+                           "build-guest-toolchain.py)")
+        if tc_manifest is not None:
+            arm64_toolchain = {
+                "hao_runtime_commit":
+                    tc_manifest.get("hao_runtime_commit"),
+                "files": len(tc_manifest.get("files", [])),
+            }
+            for rel in ARM64_TOOLCHAIN_REQUIRED:
+                if not (tc / rel).is_file():
+                    missing.append(f"arm64-toolchain {rel} (not in {tc})")
+            for entry in tc_manifest.get("files", []):
+                rel = entry.get("path", "")
+                if rel.startswith("/") or ".." in rel.split("/"):
+                    missing.append(
+                        f"arm64-toolchain manifest path escapes root: {rel}")
+                    continue
+                p = tc / rel
+                if not p.is_file() or sha256(p) != entry.get("sha256"):
+                    missing.append(
+                        f"arm64-toolchain {entry.get('path')} "
+                        "hash mismatch vs toolchain.json")
+            tc_libhao = tc / "build" / "libhao.dylib"
+            if tc_libhao.is_file():
+                check_libhao_narrowret(tc_libhao,
+                                       "arm64-toolchain libhao", missing)
+                check_libhao_app_identity(tc_libhao,
+                                          "arm64-toolchain libhao", missing)
+            tc_codeid = tc / "build" / "libhao_codeid.a"
+            if tc_codeid.is_file():
+                check_libhao_app_identity(tc_codeid,
+                                          "arm64-toolchain libhao_codeid.a",
+                                          missing)
+            staged += stage_tree(tc, out / "arm64-toolchain", args.link)
+            print("arm64-toolchain staged")
+    else:
+        missing.append(
+            "arm64-toolchain (--arm64-toolchain not given; build with "
+            "scripts/arm64-app-identity/build-guest-toolchain.py -- "
+            "fresh GoldenGate cannot prepare arm64-only apps without it)")
+    for name in ("install-guest-toolchain.sh",):
+        src = HERE / "arm64-app-identity" / name
+        if src.is_file():
+            stage_file(src, out / "scripts" / name)
+            staged.append(out / "scripts" / name)
+        else:
+            missing.append(f"scripts/arm64-app-identity/{name}")
+
     staged = sorted(set(staged))
     hao_commit = (args.hao_runtime_commit
                   or __import__("os").environ.get(
@@ -656,8 +757,17 @@ def main(argv=None):
             "<sha> of the hao-runtime the payload was built from; "
             "without it LSM cannot check hao-runtime freshness and "
             "refuses the kit at install time)")
+    if arm64_toolchain is not None and hao_commit and \
+            arm64_toolchain["hao_runtime_commit"] != hao_commit:
+        missing.append(
+            "arm64-toolchain hao-runtime commit "
+            f"{arm64_toolchain['hao_runtime_commit']} != kit "
+            f"hao-runtime commit {hao_commit} (stubs must be built by "
+            "the hao-runtime that runs them; rebuild the toolchain "
+            "from the current upstream HEAD)")
     kit = {
         "hao_runtime_commit": hao_commit or None,
+        "arm64_toolchain": arm64_toolchain,
         "format": 1,
         "golden_build": manifest.get("golden_build"),
         "donor_build": manifest.get("donor_build"),
