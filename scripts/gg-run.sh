@@ -8,7 +8,13 @@ set -u
 # gg-libs carries ncurses-5.9 builds renamed to the 5.4 install names.
 export DYLD_LIBRARY_PATH="/Volumes/GGKIT/gg-libs${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 WORKDISK=""; TARGET=""
-for d in disk0 disk1 disk2 disk3; do
+# Scan past disk3: with the installer overlay, BaseSystem image,
+# LSMPAYLOAD USB and synthesized APFS containers attached, the
+# target/work disks enumerate as disk4+ (measured 2026-12-17:
+# work=disk0 171.8, installer=disk1, target=disk4 85.9; the old
+# disk0-disk3 loop reported "disk selection failed" and assembly
+# never started).
+for d in disk0 disk1 disk2 disk3 disk4 disk5 disk6 disk7 disk8 disk9; do
   sz=$(diskutil info "$d" 2>/dev/null | awk '/Disk Size:/{print $3}')
   echo "$d size=$sz"
   case "$sz" in

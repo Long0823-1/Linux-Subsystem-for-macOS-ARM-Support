@@ -116,7 +116,9 @@ class KitTest(unittest.TestCase):
 
 
 GOOD_LIBHAO = b"\0".join(
-    s.encode() for s in kit.NARROWRET_REQUIRED) + b"\0"
+    s.encode() for s in kit.NARROWRET_REQUIRED) + b"\0" + b"\0".join(
+    kit.APP_IDENTITY_MARKERS) + b"\0"
+GOOD_CODEID = b"\0".join(kit.APP_IDENTITY_MARKERS) + b"\0"
 FULL_EMBED = [
     {"path": "System/Library/CoreServices/iconservicesagent"},
     {"path": "System/Library/CoreServices/Dock.app/Contents/MacOS/Dock"},
@@ -127,7 +129,7 @@ CACHE_RECIPES = ("golden-gate-user-seed", "golden-gate-user-template",
 
 class IconFixupGateTest(unittest.TestCase):
     def build(self, tmp, manifest_entries, cache_recipes=CACHE_RECIPES,
-              optional_json=None, libhao_blobs=(GOOD_LIBHAO,),
+              optional_json=None, libhao_blobs=(GOOD_LIBHAO,), codeid_blobs=(GOOD_CODEID,),
               extra_args=(), reims_kexts=("Graft.kext",
                                           "ReimsGraphics.kext",
                                           "RgfxGate.kext")):
@@ -143,6 +145,11 @@ class IconFixupGateTest(unittest.TestCase):
             (hk / "post" / recipe).write_text("x")
         if optional_json is not None:
             (hk / "optional.json").write_text(optional_json)
+        for i, blob in enumerate(codeid_blobs):
+            d = hk / "hooks" / f"0{i}-golden-gate-userspace" / "inputs" \
+                / "codeid_carrier"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "libhao_codeid.a").write_bytes(blob)
         for i, blob in enumerate(libhao_blobs):
             d = hk / "hooks" / f"0{i}-hao-runtime" / "inputs" / "hao_runtime" \
                 / "root" / "usr" / "lib" / "hao"
@@ -310,6 +317,28 @@ class OptionalCacheGateTest(unittest.TestCase):
             self.assertTrue(any("libhao.dylib" in m and "unverified" in m
                                 for m in data["missing"]), data["missing"])
 
+    def test_absent_or_stale_codeid_carrier_gates(self):
+        # The bridge lives in the carrier, not the payload: a kit
+        # with a patched libhao but no/stale carrier must not look
+        # complete.
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(tmp, FULL_EMBED, codeid_blobs=(),
+                              extra_args=("--recovery-only",))
+            self.assertTrue(any("libhao_codeid.a" in m
+                                and "unverified" in m
+                                for m in data["missing"]), data["missing"])
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(tmp, FULL_EMBED, codeid_blobs=(b"old\0",),
+                              extra_args=("--recovery-only",))
+            self.assertTrue(any("libhao_codeid.a" in m
+                                and "app-identity" in m
+                                for m in data["missing"]), data["missing"])
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self.build(tmp, FULL_EMBED,
+                              extra_args=("--recovery-only",))
+            self.assertFalse(any("libhao_codeid.a" in m
+                                 for m in data["missing"]), data["missing"])
+
     def test_every_libhao_copy_is_checked(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = self.build(tmp, FULL_EMBED,
@@ -317,7 +346,7 @@ class OptionalCacheGateTest(unittest.TestCase):
             bad = [m for m in data["missing"] if "narrowret" in m]
             self.assertTrue(bad, data["missing"])
             self.assertTrue(all("01-hao-runtime" in m for m in bad), bad)
-            self.assertEqual(len(data["libhao_narrowret_checked"]), 2)
+            self.assertEqual(len(data["libhao_narrowret_checked"]), 3)
 
 
 class ReimsKextReasonsTest(unittest.TestCase):

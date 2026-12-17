@@ -578,6 +578,27 @@ def main(argv=None):
             libhao_checked.append(f"hao-kit/{rel}")
             check_libhao_narrowret(libhao, f"hao-kit {rel}", missing)
             check_libhao_app_identity(libhao, f"hao-kit {rel}", missing)
+        # Codeid carrier gate: the Security.framework requirement
+        # bridge lives in the codeid_carrier artifact injected into
+        # the OS cryptex dyld cache at assembly time, NOT in the hao
+        # payload. A kit whose libhao carries the registry reader
+        # but whose carrier predates the app-identities patch would
+        # pass the libhao gate yet ship no bridge (measured gap
+        # 2026-12-17), so every libhao_codeid.a copy in hao-kit must
+        # carry the markers too, and at least one must exist.
+        hao_codeids = sorted(hao_kit.rglob("libhao_codeid.a")) \
+            if hao_kit.is_dir() else []
+        if not hao_codeids:
+            missing.append(
+                "hao-kit libhao_codeid.a (none found under hao-kit; "
+                "codeid carrier unverified -- regenerate the carrier "
+                "from a hao-runtime tree with "
+                "patches/hao-runtime-app-identities.patch and "
+                "re-stage)")
+        for codeid in hao_codeids:
+            rel = codeid.relative_to(hao_kit).as_posix()
+            libhao_checked.append(f"hao-kit/{rel}")
+            check_libhao_app_identity(codeid, f"hao-kit {rel}", missing)
         if (hao_kit / "kit.json").is_file():
             staged += stage_tree(hao_kit, out / "hao-kit", args.link)
             print("hao-kit staged")

@@ -124,11 +124,33 @@ complete にしない。
 - registry 配置・権限は installer が root 所有 0644 /
   directory 0755 で作る（reader の前提）。
 
+## 実機検証（2026-12-18、fresh GoldenGate-Bridge 単一 run）
+
+- carrier artifact（carrier.o + libhao_codeid.a B）を Tahoe guest で
+  再生成し、installer kit へ in-place 反映（libhao x4 + carrier +
+  hash 連鎖 + kit.json）。kit gate は carrier 欠落/stale も検出する。
+- guest 直接証拠: `/usr/lib/hao/libhao.dylib` sha256
+  `3c855f7c…`、Preboot cryptex dyld cache に
+  `hao-codeid-carrier` / `hao-app-identities` marker。
+- OBS auto-embed 後、`SecStaticCodeCheckValidity` で
+  `anchor trusted`、identifier + anchor apple generic +
+  `certificate leaf[subject.OU]`、元の designated requirement
+  全文が status 0。誤 identifier / 誤 OU は -67050 で拒否。
+- TCC 既存 grant（orig DR csreq seed）は embed 時に fat DR へ
+  移行された。orig csreq へ戻した状態での tccd preflight 当否は
+  未測定（probe 不在）。
+- `spctl` は embedded を依然拒否（invalid or unsupported format
+  for signature）。Gatekeeper/syspolicyd は requirement bridge の
+  対象外で、quarantine は承認 record 経路のまま
+  （hold → approve → embed → quarantine 消去を実機確認）。
+- 既存 VM への in-place 適用は不可（carrier は OS cryptex cache、
+  libhao は System snapshot に封入）。適用には kit 反映後の
+  再インストール/Recovery 再組立が必要。
+
 ## 未検証 / ブロッカー
 
-- patch 適用 payload での実機 bridge 動作（TCC 既存 grant 当否、
-  prompt 表示）は未実施。payload + codeid carrier 再生成と
-  fresh GoldenGate 単一 run 検証が残る。
+- TCC orig csreq 状態での preflight/prompt、system extension
+  activation、appex/login item 実起動は未検証。
 - ld64.lld 実 binary の pin（LLVM release 版 + sha256）と
   guest 内実 link は未実施。合成 Mach-O での ld64.lld 直接 link
   と clang shim 翻訳は検証済み。
