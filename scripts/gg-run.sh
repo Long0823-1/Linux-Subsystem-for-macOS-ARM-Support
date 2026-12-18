@@ -25,6 +25,11 @@ done
 echo "work=$WORKDISK target=$TARGET"
 [ -n "$WORKDISK" ] && [ -n "$TARGET" ] || { echo "disk selection failed"; exit 1; }
 [ -f /Volumes/GGKIT/kit.json ] || { echo "GGKIT not mounted"; exit 1; }
+# Do not erase even the work disk for a kit that cannot install ARM apps.
+for f in "${GG_ARM64_INSTALL:-/Volumes/GGKIT/scripts/install-guest-toolchain.sh}" \
+         "${GG_ARM64_TOOLCHAIN:-/Volumes/GGKIT/arm64-toolchain}/toolchain.json"; do
+  [ -f "$f" ] || { echo "kit is missing post-assembly fixup file: $f"; exit 3; }
+done
 # installer disk must differ from both
 inst=$(df /Volumes/GGKIT | awk 'NR==2{print $1}')
 case "$inst" in
