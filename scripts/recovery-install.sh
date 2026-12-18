@@ -329,26 +329,46 @@ PY
 if find "$HAOKIT" -name '*.part[0-9][0-9][0-9]' -print -quit 2>/dev/null | grep -q .; then
     echo "materializing local hao-kit (real copy + rejoined splits)"
     rm -rf "$WORK/hao-kit-local"
-    ditto "$HAOKIT" "$WORK/hao-kit-local"
-    "$PYBIN" - "$WORK/hao-kit-local" <<'PYEOF'
-import os, shutil, sys
-dst = sys.argv[1]
+    "$PYBIN" -u - "$HAOKIT" "$WORK/hao-kit-local" "$WORK/joined/hao-kit" <<'PYEOF'
+import os, re, shutil, sys, time
+src, dst, verified = sys.argv[1:]
 parts = {}
-for root, dirs, files in os.walk(dst):
-    for name in files:
-        if len(name) > 8 and name[-8:-3] == ".part" and name[-3:].isdigit():
+last_report = time.monotonic()
+def ignore(root, names):
+    skipped = []
+    for name in names:
+        if re.search(r"\.part[0-9]{3}$", name):
             orig, idx = name[:-8], name[-3:]
-            parts.setdefault(os.path.join(root, orig), []).append(
-                (int(idx), os.path.join(root, name)))
-for orig, lst in sorted(parts.items()):
+            rel = os.path.relpath(os.path.join(root, orig), src)
+            parts.setdefault(rel, []).append((int(idx), os.path.join(root, name)))
+            skipped.append(name)
+    return skipped
+def copy_file(source, target):
+    global last_report
+    result = shutil.copy2(source, target)
+    if time.monotonic() - last_report >= 15:
+        print("copying hao-kit", os.path.relpath(source, src))
+        last_report = time.monotonic()
+    return result
+# Avoid copying the split parts a second time. FAT32 cannot carry native
+# macOS symlinks or extended attributes; copytree preserves file modes and
+# any symlinks present in a non-FAT kit.
+shutil.copytree(src, dst, symlinks=True, ignore=ignore, copy_function=copy_file)
+for rel, lst in sorted(parts.items()):
+    orig = os.path.join(dst, rel)
     lst.sort()
-    print("rejoin", orig, len(lst), "parts")
-    with open(orig, "wb") as fh:
-        for _, sp in lst:
-            with open(sp, "rb") as pf:
-                shutil.copyfileobj(pf, fh, 1 << 20)
-    for _, sp in lst:
-        os.unlink(sp)
+    joined = os.path.join(verified, rel)
+    if os.path.isfile(joined):
+        # Step 1 already verified this file. Both paths are on the work
+        # volume, so moving it avoids another full copy of the split data.
+        print("reuse verified", orig)
+        os.replace(joined, orig)
+    else:
+        print("rejoin", orig, len(lst), "parts")
+        with open(orig, "wb") as fh:
+            for _, sp in lst:
+                with open(sp, "rb") as pf:
+                    shutil.copyfileobj(pf, fh, 1 << 20)
 PYEOF
     HAOKIT="$WORK/hao-kit-local"
 fi

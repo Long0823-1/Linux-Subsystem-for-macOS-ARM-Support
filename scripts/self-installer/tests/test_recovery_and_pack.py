@@ -22,6 +22,28 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 
 
+class MaterializeKitTests(unittest.TestCase):
+    def test_reuses_verified_parts_and_rejoins_when_absent(self):
+        script = (REPO / "scripts/recovery-install.sh").read_text()
+        block = script.split('"$PYBIN" -u - "$HAOKIT" "$WORK/hao-kit-local"', 1)[1]
+        block = block.split("<<'PYEOF'\n", 1)[1].split("\nPYEOF", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, dst, verified = root / "source", root / "local", root / "joined"
+            src.mkdir(); verified.mkdir()
+            (src / "ordinary").write_bytes(b"ordinary")
+            (src / "a.part000").write_bytes(b"old")
+            (verified / "a").write_bytes(b"verified")
+            (src / "b.part000").write_bytes(b"one")
+            (src / "b.part001").write_bytes(b"two")
+            subprocess.run([sys.executable, "-c", block, str(src), str(dst), str(verified)],
+                           check=True, capture_output=True)
+            self.assertEqual((dst / "ordinary").read_bytes(), b"ordinary")
+            self.assertEqual((dst / "a").read_bytes(), b"verified")
+            self.assertEqual((dst / "b").read_bytes(), b"onetwo")
+            self.assertFalse(list(dst.glob("*.part*")))
+
+
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
