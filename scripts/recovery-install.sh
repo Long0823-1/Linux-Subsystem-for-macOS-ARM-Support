@@ -106,8 +106,8 @@ fi
 # pack-installer-image.py --split-oversize) are verified by part hash and,
 # when --work is given, rejoined there; the joined file is hash-checked
 # against kit.json like any other staged file.
-"$PYBIN" - "$KIT" "$WORK" <<'PY'
-import hashlib, json, os, sys
+"$PYBIN" -u - "$KIT" "$WORK" <<'PY'
+import hashlib, json, os, sys, time
 kit, work = sys.argv[1], sys.argv[2]
 data = json.load(open(os.path.join(kit, "kit.json")))
 print("kit golden=%s donor=%s profile=%s complete=%s files=%d" % (
@@ -119,11 +119,20 @@ split = {}
 sp = os.path.join(kit, "split-manifest.json")
 if os.path.isfile(sp):
     split = json.load(open(sp)).get("files", {})
+last_report = time.monotonic()
+bytes_read = 0
 def sha256(path):
+    global last_report, bytes_read
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         for block in iter(lambda: fh.read(1 << 20), b""):
             h.update(block)
+            bytes_read += len(block)
+            now = time.monotonic()
+            if now - last_report >= 15:
+                print("kit verification: bytes_read=%d file=%s" % (
+                    bytes_read, os.path.relpath(path, kit)))
+                last_report = now
     return h.hexdigest()
 bad = 0
 for f in data.get("files", []):
