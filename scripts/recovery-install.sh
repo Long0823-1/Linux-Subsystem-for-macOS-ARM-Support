@@ -69,6 +69,18 @@ done
 [ -n "$KIT" ] || { echo "usage: $0 --kit /Volumes/<kit> [--target-disk diskN --work DIR --execute --i-understand-this-erases-the-target]" >&2; exit 2; }
 [ -f "$KIT/kit.json" ] || { echo "no kit.json in $KIT -- not a kit volume" >&2; exit 1; }
 
+# Check these small prerequisites before spending time verifying and joining
+# the large kit. The full manifest check below still verifies their contents.
+if [ "$EXECUTE" -eq 1 ]; then
+    for f in "${GG_ARM64_INSTALL:-$KIT/scripts/install-guest-toolchain.sh}" \
+             "${GG_ARM64_TOOLCHAIN:-$KIT/arm64-toolchain}/toolchain.json"; do
+        [ -f "$f" ] || {
+            echo "kit is missing post-assembly fixup file: $f" >&2
+            echo "Stopping before any write to /dev/${TARGET_DISK:-unknown}." >&2
+            exit 3; }
+    done
+fi
+
 # Recovery lacks libpanel/libncurses (kit CPython links them); gg-libs
 # in the kit root carries compatible builds. Inherited by hao-kit py.
 if [ -d "$KIT/gg-libs" ]; then

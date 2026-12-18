@@ -160,6 +160,18 @@ def run_recovery(kit, tmp, *extra, **env_extra):
 
 
 class RecoveryExecuteTest(unittest.TestCase):
+    def test_missing_arm_toolchain_rejected_before_hashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = make_kit(tmp)
+            (kit / "arm64-toolchain/toolchain.json").unlink()
+            r = run_recovery(kit, tmp, "--target-disk", "disk2",
+                             "--work", str(Path(tmp) / "work"),
+                             "--execute", "--i-understand-this-erases-the-target")
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertIn("Stopping before any write", r.stderr)
+            self.assertNotIn("kit check:", r.stdout)
+            self.assertFalse((Path(tmp) / "record.txt").exists())
+
     def test_execute_reaches_golden_assemble_with_explicit_disk(self):
         with tempfile.TemporaryDirectory() as tmp:
             kit = make_kit(tmp)

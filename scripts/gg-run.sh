@@ -25,6 +25,11 @@ done
 echo "work=$WORKDISK target=$TARGET"
 [ -n "$WORKDISK" ] && [ -n "$TARGET" ] || { echo "disk selection failed"; exit 1; }
 [ -f /Volumes/GGKIT/kit.json ] || { echo "GGKIT not mounted"; exit 1; }
+# Do not erase even the work disk for a kit that cannot install ARM apps.
+for f in "${GG_ARM64_INSTALL:-/Volumes/GGKIT/scripts/install-guest-toolchain.sh}" \
+         "${GG_ARM64_TOOLCHAIN:-/Volumes/GGKIT/arm64-toolchain}/toolchain.json"; do
+  [ -f "$f" ] || { echo "kit is missing post-assembly fixup file: $f"; exit 3; }
+done
 # installer disk must differ from both
 inst=$(df /Volumes/GGKIT | awk 'NR==2{print $1}')
 case "$inst" in
@@ -38,7 +43,16 @@ if [ -f /Volumes/LSMPAYLOAD/lsm-offline-setup.sh ]; then
   echo "account payload: /Volumes/LSMPAYLOAD"
 fi
 # shellcheck disable=SC2086
-nohup sh /Volumes/GGKIT/scripts/recovery-install.sh --kit /Volumes/GGKIT \
+nohup sh -c '
+  sh /Volumes/GGKIT/scripts/recovery-install.sh "$@"
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo LSM_INSTALL_OK
+  else
+    echo "LSM_INSTALL_FAILED:$rc"
+  fi
+  exit "$rc"
+' gg-install --kit /Volumes/GGKIT \
   --target-disk "$TARGET" --work /Volumes/GGWORK/gg-local \
   $ACCOUNT_ARG \
   --execute --i-understand-this-erases-the-target \
