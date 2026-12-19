@@ -1,0 +1,267 @@
+# reims-vgpu: RgfxGate Data-volume wait (x86-64) and its diagnostic record.
+#
+# Base: steelbrain/reims-vgpu 43208fdfd6b75977beb9959d05a19c213c7744fa
+# (the Arch reference checkout ~/reims-vgpu; apply with `git apply` there or
+# in a worktree of it, then rebuild the guest set on a Mac:
+# `make -C guest prebuilt`, which rewrites guest/prebuilt/set.toml hashes).
+#
+# Why: on Golden Gate (Darwin 27) x86-64 the Data volume mount completed
+# 69 s after boot, past installEntry's old 600x100 ms (~60 s) wait, so
+# RgfxGate gave up (RGFX_GATE_NO_DATA_VOLUME), /Library/GPUBundles stayed
+# empty and MTLCreateSystemDefaultDevice returned no device. x86-64 now
+# waits up to ~300 s; arm64e keeps ~60 s and its BaseSystem watch is
+# unchanged. The wait publishes RgfxGateDataWait on IOResources (stage:
+# IOBSD/context vs /Library/Preferences vs ready, last lookup errno,
+# elapsed seconds; rgfx_pass.h) and logs the same, so a timeout says which
+# wait it was. Host log wording no longer hard-codes 60 s.
+#
+diff --git a/crates/reims-ctl/src/runtime.rs b/crates/reims-ctl/src/runtime.rs
+index 59f719b56..8eb241226 100644
+--- a/crates/reims-ctl/src/runtime.rs
++++ b/crates/reims-ctl/src/runtime.rs
+@@ -2878,7 +2878,7 @@ mod tests {
+                               driver and this host speak 3, so macOS draws its desktop in \
+                               software, without Metal; RgfxGate, which replaces the bundle as \
+                               macOS boots: gave up waiting for the Data volume, which had not \
+-                              mounted about 60 s into the boot";
++                              mounted in time";
+     const USED_LINE: &str = "reims-vgpu: guest bundle used: the guest's Metal bundle is of this \
+                              host's wire version, 3, on this boot, so macOS draws its desktop \
+                              with Metal again\n";
+diff --git a/crates/reims-vgpu/src/graphics/guest_drivers.rs b/crates/reims-vgpu/src/graphics/guest_drivers.rs
+index 26ed695e2..1fc0945af 100644
+--- a/crates/reims-vgpu/src/graphics/guest_drivers.rs
++++ b/crates/reims-vgpu/src/graphics/guest_drivers.rs
+@@ -122,7 +122,7 @@ fn gate(bundle: GuestBundle) -> String {
+             e => format!("its write of the bundle failed ({})", errno(e)),
+         },
+         RGFX_GATE_NO_DATA_VOLUME => {
+-            "gave up waiting for the Data volume, which had not mounted about 60 s into the boot"
++            "gave up waiting for the Data volume, which had not mounted in time"
+                 .to_string()
+         }
+         RGFX_GATE_SKIPPED => "installs nothing in the installer or Recovery".to_string(),
+diff --git a/guest/rgfxgate/src/RgfxGate.hpp b/guest/rgfxgate/src/RgfxGate.hpp
+index e91bdd2d2..19702517d 100644
+--- a/guest/rgfxgate/src/RgfxGate.hpp
++++ b/guest/rgfxgate/src/RgfxGate.hpp
+@@ -75,6 +75,14 @@ static constexpr const char *kInstallDoneKey = "RgfxGateInstallDone";
+ // kRgfxGateInstallResultKey, kept in step by hand).
+ static constexpr const char *kInstallResultKey = "RgfxGateInstallResult";
+ 
++// The IOResources property the wait before a pass publishes as it ends
++// (rgfx_pass.h, rgfx_data_wait_pack): an OSNumber with the stage the wait
++// ended in (IOBSD, /Library/Preferences, or ready), the errno of its last
++// failed lookup and its elapsed seconds, so a pass that gave up waiting for
++// the Data volume says which wait it was and what the lookup answered,
++// instead of only RGFX_GATE_NO_DATA_VOLUME.
++static constexpr const char *kDataWaitKey = "RgfxGateDataWait";
++
+ // The IOResources property arm64's watch publishes (rgfx_pass.h): from the end
+ // of the BaseSystem's pass until the watch ends, the id of the root file system
+ // the last pass ended under; false once the watch has ended. A boot that starts
+diff --git a/guest/rgfxgate/src/RgfxGateInstall.cpp b/guest/rgfxgate/src/RgfxGateInstall.cpp
+index e9acb4330..598074b3c 100644
+--- a/guest/rgfxgate/src/RgfxGateInstall.cpp
++++ b/guest/rgfxgate/src/RgfxGateInstall.cpp
+@@ -1139,37 +1139,76 @@ static void watchDataVolumes(uint64_t last) {
+ }
+ #endif
+ 
++// Publishes how the wait before the pass ended (RgfxGate.hpp, kDataWaitKey)
++// and logs it with the parts the packed number leaves out: whether IOBSD was
++// ever seen (a wait that saw it but never got a context is not one BSD never
++// came up in) and how many lookups ran.
++static void recordDataWait(RgfxDataWaitStage stage, bool iobsdSeen, int lookupErrno,
++                           uint32_t polls, uint32_t lookups) {
++	OSNumber *n = OSNumber::withNumber(rgfx_data_wait_pack(stage, lookupErrno, polls), 32);
++	if (n != nullptr) {
++		IOService::publishResource(kDataWaitKey, n);
++		n->release();
++	}
++	static const char *const stages[] = {"iobsd", "preferences", "ready"};
++	graft_client_log(kClientID,
++	                 "Data volume wait ended: stage %s, iobsd %s, lookups %u, "
++	                 "last lookup errno %d, elapsed ~%u ms",
++	                 stages[stage], iobsdSeen ? "seen" : "never seen", lookups, lookupErrno,
++	                 rgfx_data_wait_elapsed_ms(polls));
++}
++
+ static void installEntry(void *, wait_result_t) {
+ 	// Wait for the Data volume to mount, then install. /Library/Preferences only
+ 	// exists once Data is up, so waiting on it (rather than /Library, a firmlink
+ 	// that can resolve to the read-only system volume first) means a container
+ 	// we create afterwards always lands on Data, not a placeholder Data later
+-	// shadows. Up to ~60 s, then give up for this boot. Sleep before the first
+-	// lookup: this thread is entered as a continuation very early in boot, and
+-	// IOSleep yields it through the scheduler into a normal preemptible state
+-	// before it takes the VFS namecache lock, which a development kernel
+-	// otherwise faults on (lock_rw_old.c, preemption check). The VFS context
+-	// waits for IOBSD too: Graft starts this kext before BSD is up on some
+-	// releases, and a credential taken before the kernel task has its BSD
+-	// process panics (Darwin 20: "thread wants credential but has no BSD
+-	// process").
++	// shadows. Up to the limit rgfx_pass.h sets for this architecture (~300 s on
++	// x86-64, whose Golden Gate Data volume mounted 69 s into a boot the old
++	// ~60 s limit gave up on; ~60 s on arm64e, as before), then give up for this
++	// boot. Sleep before the first lookup: this thread is entered as a
++	// continuation very early in boot, and IOSleep yields it through the
++	// scheduler into a normal preemptible state before it takes the VFS
++	// namecache lock, which a development kernel otherwise faults on
++	// (lock_rw_old.c, preemption check). The VFS context waits for IOBSD too:
++	// Graft starts this kext before BSD is up on some releases, and a credential
++	// taken before the kernel task has its BSD process panics (Darwin 20:
++	// "thread wants credential but has no BSD process").
++#if defined(__arm64e__)
++	const uint32_t maxPolls = rgfx_data_wait_max_polls(true);
++#else
++	const uint32_t maxPolls = rgfx_data_wait_max_polls(false);
++#endif
+ 	vfs_context_t ctx = nullptr;
+ 	bool ready = false;
+-	for (int i = 0; i < 600; i++) {
+-		IOSleep(100);
++	bool iobsdSeen = false;
++	int lookupErrno = 0;
++	uint32_t polls = 0;
++	uint32_t lookups = 0;
++	for (; polls < maxPolls; polls++) {
++		IOSleep(kRgfxDataWaitPollMs);
+ 		if (!ctx) {
+ 			IOService *resources = IOService::getResourceService();
+ 			if (!resources || !resources->getProperty("IOBSD"))
+ 				continue;
++			iobsdSeen = true;
+ 			ctx = vfs_context_create(nullptr);
++			if (!ctx)
++				continue;
+ 		}
+ 		vnode_t vp = nullptr;
+-		if (ctx && vnode_lookup("/Library/Preferences", 0, &vp, ctx) == 0) {
++		lookups++;
++		const int err = vnode_lookup("/Library/Preferences", 0, &vp, ctx);
++		if (err == 0) {
+ 			vnode_put(vp);
+ 			ready = true;
++			polls++;
+ 			break;
+ 		}
++		lookupErrno = err;
+ 	}
++	const RgfxDataWaitStage waitStage = rgfx_data_wait_stage(ctx != nullptr, ready);
++	recordDataWait(waitStage, iobsdSeen, lookupErrno, polls, lookups);
+ 	if (ctx)
+ 		vfs_context_rele(ctx);
+ #if defined(__arm64e__)
+@@ -1185,7 +1224,11 @@ static void installEntry(void *, wait_result_t) {
+ 		doInstall();
+ 	else {
+ 		graft_client_log(kClientID, "Data volume never appeared; no install");
+-		recordInstallState(RGFX_GATE_NO_DATA_VOLUME, "refused", "Data volume never mounted");
++		recordInstallState(RGFX_GATE_NO_DATA_VOLUME, "refused",
++		                   waitStage == kRgfxDataWaitIobsd
++		                       ? "Data volume wait gave up before IOBSD / a VFS context"
++		                       : "Data volume never mounted (/Library/Preferences lookup "
++		                         "kept failing; see RgfxGateDataWait)");
+ 	}
+ #if defined(__arm64e__)
+ 	if (watch)
+diff --git a/guest/rgfxgate/src/rgfx_pass.h b/guest/rgfxgate/src/rgfx_pass.h
+index 23515ea55..4ddf001dd 100644
+--- a/guest/rgfxgate/src/rgfx_pass.h
++++ b/guest/rgfxgate/src/rgfx_pass.h
+@@ -53,3 +53,57 @@ static inline bool rgfx_watch_passes(bool have, uint64_t id, uint64_t last) {
+ static inline bool rgfx_watch_ends(bool base_system, bool have, uint64_t id, uint64_t last) {
+ 	return !base_system && have && id == last;
+ }
++
++// The wait before a pass: for IOBSD (so a VFS context can be taken), then for
++// /Library/Preferences, which only exists once the Data volume is up
++// (RgfxGateInstall.cpp, installEntry). One look every kRgfxDataWaitPollMs.
++// The x86-64 limit is five minutes: on a Golden Gate (Darwin 27) x86-64 guest
++// the Data volume's mount completed 69 s after boot, past the old ~60 s limit
++// (600 looks), so the pass gave up, no bundle was installed and Metal found no
++// device, although Data and /Library/Preferences were present after boot.
++// arm64e keeps the old limit: its BaseSystem pass and the watch after it are
++// unchanged, and its temporary Data volume is there from the start.
++static constexpr uint32_t kRgfxDataWaitPollMs = 100;
++static constexpr uint32_t kRgfxDataWaitMaxPollsX86 = 3000;   // ~300 s
++static constexpr uint32_t kRgfxDataWaitMaxPollsArm64e = 600; // ~60 s, as before
++
++static inline uint32_t rgfx_data_wait_max_polls(bool arm64e) {
++	return arm64e ? kRgfxDataWaitMaxPollsArm64e : kRgfxDataWaitMaxPollsX86;
++}
++
++// Where the wait stands, for its diagnostic record (RgfxGate.hpp,
++// kDataWaitKey): still short of a VFS context (IOBSD not up, or the context
++// could not be taken), waiting on /Library/Preferences with a context in
++// hand, or done.
++enum RgfxDataWaitStage : int {
++	kRgfxDataWaitIobsd = 0,
++	kRgfxDataWaitPreferences = 1,
++	kRgfxDataWaitReady = 2,
++};
++
++static inline RgfxDataWaitStage rgfx_data_wait_stage(bool have_context, bool ready) {
++	if (ready)
++		return kRgfxDataWaitReady;
++	return have_context ? kRgfxDataWaitPreferences : kRgfxDataWaitIobsd;
++}
++
++// The wait's elapsed time by its looks alone (each look sleeps first); the
++// lookups themselves are not timed, so this is a floor, close enough to tell
++// a 69 s mount from a 60 s limit.
++static inline uint32_t rgfx_data_wait_elapsed_ms(uint32_t polls) {
++	return polls * kRgfxDataWaitPollMs;
++}
++
++// The diagnostic number the wait publishes: the stage in bits 0 to 7, the
++// errno of the last failed /Library/Preferences lookup in bits 8 to 15 (0
++// where no lookup ran or none failed), and the elapsed whole seconds in bits
++// 16 to 31, capped. A timeout in the IOBSD stage with errno 0 never got to
++// look; one in the Preferences stage says what the lookup kept answering.
++static inline uint32_t rgfx_data_wait_pack(RgfxDataWaitStage stage, int lookup_errno,
++                                           uint32_t polls) {
++	uint32_t seconds = rgfx_data_wait_elapsed_ms(polls) / 1000;
++	if (seconds > 0xffff)
++		seconds = 0xffff;
++	const uint32_t err = lookup_errno > 0 ? static_cast<uint32_t>(lookup_errno) & 0xff : 0;
++	return static_cast<uint32_t>(stage) | err << 8 | seconds << 16;
++}
+diff --git a/guest/rgfxgate/tests/pass_test.cpp b/guest/rgfxgate/tests/pass_test.cpp
+index 98bfe809d..8275fbf68 100644
+--- a/guest/rgfxgate/tests/pass_test.cpp
++++ b/guest/rgfxgate/tests/pass_test.cpp
+@@ -40,6 +40,32 @@ int main() {
+ 	assert(!rgfx_watch_ends(false, false, 0, tmpfs));
+ 	assert(!rgfx_watch_ends(false, true, data, tmpfs));
+ 
++	// --- the wait before a pass ----------------------------------------------
++	// x86-64 waits ~300 s: a Data volume mounting 69 s into the boot (690
++	// looks) is inside the limit the old 600-look wait expired before.
++	assert(rgfx_data_wait_max_polls(false) == 3000);
++	assert(rgfx_data_wait_elapsed_ms(rgfx_data_wait_max_polls(false)) == 300000);
++	assert(690 < rgfx_data_wait_max_polls(false));
++	// arm64e keeps the old ~60 s limit, so its BaseSystem pass and watch are
++	// unchanged.
++	assert(rgfx_data_wait_max_polls(true) == 600);
++	assert(rgfx_data_wait_elapsed_ms(rgfx_data_wait_max_polls(true)) == 60000);
++	// The stage separates the IOBSD/context wait from the Preferences wait.
++	assert(rgfx_data_wait_stage(false, false) == kRgfxDataWaitIobsd);
++	assert(rgfx_data_wait_stage(true, false) == kRgfxDataWaitPreferences);
++	assert(rgfx_data_wait_stage(true, true) == kRgfxDataWaitReady);
++	assert(rgfx_data_wait_stage(false, true) == kRgfxDataWaitReady);
++	// The packed diagnostic: stage, last lookup errno, elapsed seconds.
++	assert(rgfx_data_wait_pack(kRgfxDataWaitPreferences, 2, 3000) ==
++	       (1u | 2u << 8 | 300u << 16));
++	assert(rgfx_data_wait_pack(kRgfxDataWaitIobsd, 0, 600) == (0u | 60u << 16));
++	assert(rgfx_data_wait_pack(kRgfxDataWaitReady, 2, 691) ==
++	       (2u | 2u << 8 | 69u << 16));
++	// A negative or oversized errno never bleeds into the other fields.
++	assert(rgfx_data_wait_pack(kRgfxDataWaitPreferences, -1, 10) == (1u | 1u << 16));
++	assert(rgfx_data_wait_pack(kRgfxDataWaitPreferences, 0x123, 10) ==
++	       (1u | 0x23u << 8 | 1u << 16));
++
+ 	std::puts("pass_test: ok");
+ 	return 0;
+ }

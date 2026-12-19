@@ -108,3 +108,42 @@ generic-skip-hello の扱い決定。
 - generic-skip-hello との競合、display-state/windowserver-filter shim の挙動変化。
 - QEMU 側は実験 VM が既に `graphics = "reims-vgpu"`（scripts 側の作業範囲）。
   hao 大元の qemu-vm 参照構成（-vga std）からの置換は別途。
+
+## RgfxGate Data 待ち修正（2026-12-19 実測）
+
+GoldenGate 27.2.1 x86_64 では Data マウント完了が boot 後 69 秒で、
+RgfxGate `installEntry()` の旧待ち 600×100ms（約60秒）が先に期限切れし、
+`RGFX_GATE_NO_DATA_VOLUME` で bundle 未配置・Metal no-device になっていた。
+署名は原因ではない。修正は `patches/reims-vgpu-rgfxgate-data-wait.patch`
+（base: steelbrain/reims-vgpu `43208fdfd`）として保持する:
+
+- x86_64 の待ち上限を約300秒へ延長。arm64e は約60秒のまま
+  （BaseSystem pass + watch は不変）。
+- 待ちの診断を IOResources `RgfxGateDataWait` と log へ記録
+  （stage: IOBSD/context 待ち・`/Library/Preferences` 待ち・ready、
+  最後の lookup errno、経過秒）。LSM の Metal probe が decode する。
+- host log 文言の「about 60 s」固定を除去。
+
+再ビルド手順（Mac 必須、Linux では不可）: patch 適用後
+`make -C guest/rgfxgate test`、`make -C guest/bundle package`、
+`make -C guest/rgfxgate BUNDLE_DIR=<署名済み reims-graphics.bundle>`。
+set 化は `guest/tools/prebuilt.py stage/record/check` で、
+`guest/prebuilt/set.toml` と `sources.toml` の hash pin を更新する。
+2026-12-19 の実測ビルドは Tahoe guest（Xcode 26.5 / SDK 26.5）で
+RgfxGate のみ再生成し、bundle payload は配置済み bundle と同一、
+Graft/ReimsGraphics は上流 prebuilt のまま。新 RgfxGate sha256 は
+`65bffbb9d7ade33ee6f6c89f76e6d859f064fd1cd4fc911877b3d449074d3e59`、
+set.toml sha256 は
+`786346f75d5b4dd546e28169c53d8d1f7c2a6ef0aed3d80df2d301ba34ef90d0`。
+`prebuilt.py check` 合格。bundle の ad-hoc 署名は上流 Makefile の正規手順で、
+署名検証・Gatekeeper・承認記録の迂回はしていない。
+
+検証（隔離 GG-Validation-29、run 28 fresh-install guest の clone、
+ESP の RgfxGate のみ差し替え）: data_wait ready 69秒、
+`RgfxGateInstallResult=installed`、`/Library/GPUBundles` へ配置、
+Metal compute probe 全 stage 合格（device/shader/pipeline/dispatch/
+readback）。再起動後も present 72秒で probe 合格。Zed は first frame
+描画（従来は Metal device 不在で window を開けなかった）。
+未検証: 画面合成の目視（QMP screendump は VGA 側で黒）、
+再ビルド set での新規 SSD 導入（容量と同時実行の制約で未実施。
+installer image 内 hao-kit の guest set 差し替えと kit manifest 更新が前提）。
