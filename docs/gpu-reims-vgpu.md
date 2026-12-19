@@ -145,5 +145,16 @@ Metal compute probe 全 stage 合格（device/shader/pipeline/dispatch/
 readback）。再起動後も present 72秒で probe 合格。Zed は first frame
 描画（従来は Metal device 不在で window を開けなかった）。
 未検証: 画面合成の目視（QMP screendump は VGA 側で黒）、
-再ビルド set での新規 SSD 導入（容量と同時実行の制約で未実施。
-installer image 内 hao-kit の guest set 差し替えと kit manifest 更新が前提）。
+動画加速と Metal API 全体。
+
+### 新規 SSD 導入（2026-12-20 実測）
+
+隔離 run 31 で修正版セットを含む新規導入が完了し、GoldenGate 27.2.1
+が起動した。RgfxGate は installed、Data ready は 79 秒。Metal の
+device、shader、pipeline、dispatch、GPU readback と Zed の署名・CLI・
+ローカル Git 回帰試験が合格した。画面合成試験は permission-required。
+
+先行 run 30 は手動で差分を構成した際に旧 RgfxGate の出所ハッシュが
+残り、hao-opencore の検証で停止した。既存の
+`patch_reims_kext_reasons` をステージ済み hao-kit に適用し、
+kit manifest を更新して再試験した。出所検証の無効化は行っていない。
