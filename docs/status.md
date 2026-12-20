@@ -875,3 +875,44 @@ sandbox 適用後に probe fault が起きる他の経路 (UNKNOWN な private
   pack-installer-image.py --split-oversize）でも同じprotocol 2
   スクリプトが入る。差し替え時はkit.jsonのhash整合が必須
   （recovery-install.shが全ファイルsha256検証する）。
+
+## 2026-12-20 export trie empty edge修正（VLC unresolved解消）
+
+- 真因: strict prefix名（例 `_config_ChainParse` 対
+  `_config_ChainParseOptions`）のterminalはnode上ではなく空edge
+  (`""`) の子nodeにあり、その子は更に長い名前のedgeも持つ
+  （libvlccore `_vlc_stream_Read` の空edge子から
+  ReadBlock/ReadDir/ReadPartial、ReadLineは親側）。
+  hao-runtimeの全trie walkerが空edgeをmalformed扱い/skipしていた。
+  実物emulation: libvlccore 760 export中32件、libvlc 312件中5件が
+  旧walkで到達不能。
+- `patches/hao-runtime-export-trie-empty-edge.patch` 追加:
+  macho.c `hao_image_export_info` と bridge.c `trie_has` は
+  一致edge優先＋空edge fallbackのbacktracking検索、
+  `trie_walk_node` は空edge子を同range/同prefix長でwalk、
+  `trie_visit` は空edgeを同名長で再帰。空edge連鎖16・深さ512・
+  訪問node数に上限（循環trie対策）。dsc.c rev_walkは対応済み。
+  libhaoに `hao-export-trie-empty-edge` markerを入れ、
+  build-installer-kit.pyがmarker無しlibhaoのkitをcompleteにしない。
+- Tahoe guest build（d25585f + sdk26/narrowret/app-identities +
+  本patch）: 新libhao sha256
+  `0c1e7f5e02afa94071449659e54dc28f6f773a4b94d4ae1c8c0da1c565beeabf`、
+  他build生成物は従来hashと一致。test_macho 172 passed
+  （合成prefix trie両edge順・空edge越しの長い名前・backtracking・
+  空edge循環を追加）、test_bridge passed。
+- installer overlay（gpu-vlc-overlay-20261220、源像は不変）:
+  libhao全5copy、payload-manifest/build.jsonのlibhao hash、
+  arm64-toolchain/toolchain.json、kit.json hash chainを更新し
+  NBD readback検証済み。hao_runtime_commitはd25585fのまま
+  （upstream HEAD一致、鮮度gate維持）。
+- 隔離run32（run31 diskのqcow2 backing clone、run31不変）で
+  新libhaoをhao front経由で検証: VLC unresolved 596→359
+  （残りは `__objc_empty_vtable` 358 + `_OBJC_CLASS_$_SUUpdater` 1、
+  Sparkle未load。export trie対象は全解決）、合成WAV transcode
+  成功（mono 44.1kHz 41895 frame、非無音）。再生はaudio device
+  無しで終了せず未検証。Zed CLI/git、VS Code jitless CLIは
+  unresolved 0、Metal compute probe passed、OBSは自動準備＋
+  起動process確認（新libhao経由はentitlement refusalで未検証）。
+- 未検証: 新kitでのfresh SSD install（root空き94G、145GiB guardに
+  不足。容量確保はユーザ指示待ち）。既存VMへの反映はRecovery
+  再組立が必要で、libhao単体差し替えは未実施。

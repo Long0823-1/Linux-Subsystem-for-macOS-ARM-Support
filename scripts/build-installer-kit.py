@@ -184,6 +184,23 @@ def check_libhao_app_identity(path, label, missing):
                 "regenerate the payload + codeid carrier)")
 
 
+# Export-trie empty-edge fix (patches/hao-runtime-export-trie-empty-
+# edge.patch): libhao must carry the marker string, or strict-prefix
+# exports (VLC's _config_ChainParse beside _config_ChainParseOptions)
+# never resolve and VLC shows hundreds of unresolved imports.
+EXPORT_TRIE_MARKER = b"hao-export-trie-empty-edge"
+
+
+def check_libhao_export_trie(path, label, missing):
+    if EXPORT_TRIE_MARKER not in path.read_bytes():
+        missing.append(
+            f"{label} export-trie empty-edge fix "
+            "(hao-export-trie-empty-edge marker absent; rebuild "
+            "hao-runtime with "
+            "patches/hao-runtime-export-trie-empty-edge.patch and "
+            "regenerate the payload + toolchain libhao)")
+
+
 def check_libhao_narrowret(path, label, missing):
     """Append a missing entry per narrowret symbol absent from path."""
     blob = path.read_bytes()
@@ -484,6 +501,7 @@ def main(argv=None):
         if libhao.exists():
             libhao_checked.append(str(libhao))
             check_libhao_narrowret(libhao, "hao_runtime libhao", missing)
+            check_libhao_export_trie(libhao, "hao_runtime libhao", missing)
     # The artifacts copy alone is not enough: in --recovery-only mode
     # artifacts carries only prelinked/, so an absent artifacts libhao
     # used to let the narrowret gate pass silently. The hao-kit check
@@ -578,6 +596,7 @@ def main(argv=None):
             libhao_checked.append(f"hao-kit/{rel}")
             check_libhao_narrowret(libhao, f"hao-kit {rel}", missing)
             check_libhao_app_identity(libhao, f"hao-kit {rel}", missing)
+            check_libhao_export_trie(libhao, f"hao-kit {rel}", missing)
         # Codeid carrier gate: the Security.framework requirement
         # bridge lives in the codeid_carrier artifact injected into
         # the OS cryptex dyld cache at assembly time, NOT in the hao
@@ -748,6 +767,8 @@ def main(argv=None):
                                        "arm64-toolchain libhao", missing)
                 check_libhao_app_identity(tc_libhao,
                                           "arm64-toolchain libhao", missing)
+                check_libhao_export_trie(tc_libhao,
+                                         "arm64-toolchain libhao", missing)
             tc_codeid = tc / "build" / "libhao_codeid.a"
             if tc_codeid.is_file():
                 check_libhao_app_identity(tc_codeid,
@@ -799,6 +820,8 @@ def main(argv=None):
         "missing": missing,
         "optional_cache": optional_cache,
         "libhao_narrowret_checked": libhao_checked,
+        "libhao_export_trie_checked": [
+            p for p in libhao_checked if p.endswith("libhao.dylib")],
         "reims_kext_reasons": reims_kext_reasons,
         "files": [
             {"path": p.relative_to(out).as_posix(), "size": p.stat().st_size, "sha256": sha256(p)}
