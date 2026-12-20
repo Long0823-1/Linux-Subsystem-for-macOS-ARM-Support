@@ -49,6 +49,9 @@ BUILD_INPUTS = ("hao-stub", "front/stub.o", "libhao.dylib",
 # libhao_codeid.a (Security carrier) must both contain them.
 REGISTRY_MARKERS = (b"/Library/Application Support/LSM",
                     b"hao-app-identities")
+# Marker the export-trie empty-edge patch adds to libhao; without it
+# strict-prefix exports never resolve (VLC unresolved imports).
+EXPORT_TRIE_MARKER = b"hao-export-trie-empty-edge"
 HERE = Path(__file__).resolve().parent
 
 
@@ -169,6 +172,14 @@ def main(argv=None):
                   "patches/hao-runtime-app-identities.patch",
                   file=sys.stderr)
             return 1
+
+    if EXPORT_TRIE_MARKER not in (build / "libhao.dylib").read_bytes():
+        print("libhao.dylib lacks the export-trie empty-edge fix "
+              "(hao-export-trie-empty-edge marker absent); rebuild "
+              "hao-runtime with "
+              "patches/hao-runtime-export-trie-empty-edge.patch",
+              file=sys.stderr)
+        return 1
 
     out.mkdir(parents=True, exist_ok=True)
     staged = []

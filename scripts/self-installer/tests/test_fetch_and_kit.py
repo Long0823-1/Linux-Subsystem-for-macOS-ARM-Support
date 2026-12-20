@@ -433,6 +433,22 @@ class NarrowretGateTest(unittest.TestCase):
             paths = {f["path"] for f in data["files"]}
             self.assertIn("scripts/wphelper.app/Contents/MacOS/wphelper", paths)
 
+    def test_export_trie_gate_and_patch(self):
+        text = (REPO / "patches/hao-runtime-export-trie-empty-edge.patch").read_text()
+        self.assertIn("hao-export-trie-empty-edge", text)
+        self.assertIn("export_trie_terminal", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            libhao = Path(tmp) / "libhao.dylib"
+            missing = []
+            libhao.write_bytes(b"old libhao without the fix")
+            kit.check_libhao_export_trie(libhao, "test libhao", missing)
+            self.assertEqual(len(missing), 1)
+            self.assertIn("export-trie", missing[0])
+            missing = []
+            libhao.write_bytes(b"xx hao-export-trie-empty-edge yy")
+            kit.check_libhao_export_trie(libhao, "test libhao", missing)
+            self.assertEqual(missing, [])
+
     def test_rendering_patch_has_55_entries(self):
         text = (REPO / "patches/hao-runtime-narrowret-rendering.patch").read_text()
         added = [line for line in text.splitlines()
