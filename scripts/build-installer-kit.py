@@ -244,6 +244,38 @@ def check_overlay_plan(hao_kit, missing):
         missing.append(f"hao-kit overlay-plan invalid: {exc}")
 
 
+def check_hao_payload_manifests(hao_kit, missing):
+    """Verify hao_runtime payload-manifest cross-pins inside hao-kit.
+
+    hao-install.py hash_rest refuses a payload whose files do not match
+    payload-manifest.json. Replacing libhao rewrites build.json (its
+    embedded libhao hash), so the manifest pin for build.json must be
+    regenerated too; run 36 failed in Recovery on exactly that stale
+    pin. Check every staged hao_runtime copy before building.
+    """
+    manifests = sorted(hao_kit.glob("**/hao_runtime/payload-manifest.json"))
+    if not manifests:
+        missing.append("hao-kit hao_runtime payload-manifest.json (none found)")
+        return
+    for manifest_path in manifests:
+        payload = manifest_path.parent
+        label = manifest_path.relative_to(hao_kit).as_posix()
+        try:
+            files = json.loads(manifest_path.read_text())["files"]
+            if not isinstance(files, dict) or not files:
+                raise ValueError("invalid files map")
+            for rel, pin in sorted(files.items()):
+                path = Path(rel)
+                if path.is_absolute() or ".." in path.parts or not path.parts:
+                    raise ValueError(f"invalid payload path {rel}")
+                source = payload / path
+                if not source.is_file() or sha256(source) != pin:
+                    missing.append(
+                        f"hao-kit payload-manifest hash mismatch: {label}: {rel}")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            missing.append(f"hao-kit payload-manifest invalid: {label}: {exc}")
+
+
 def stage_file(src, dst, link=False):
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists():
@@ -552,6 +584,7 @@ def main(argv=None):
     if args.hao_kit:
         hao_kit = Path(args.hao_kit).expanduser()
         check_overlay_plan(hao_kit, missing)
+        check_hao_payload_manifests(hao_kit, missing)
         for rel in ("kit.json", "assembly-source/golden-assemble.sh",
                     "py-x86_64/bin/python3.12", "hooks", "post"):
             if not (hao_kit / rel).exists():

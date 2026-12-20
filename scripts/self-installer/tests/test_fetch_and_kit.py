@@ -106,6 +106,31 @@ class KitTest(unittest.TestCase):
             kit.check_overlay_plan(root, missing)
             self.assertTrue(any("invalid overlay path" in item for item in missing))
 
+
+    def test_payload_manifest_checks_cross_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = root / "hooks/03-hao-runtime/inputs/hao_runtime"
+            payload.mkdir(parents=True)
+            build = payload / "build.json"
+            build.write_bytes(b'{"libhao": "new"}')
+            manifest = {"files": {
+                "build.json": hashlib.sha256(build.read_bytes()).hexdigest()}}
+            (payload / "payload-manifest.json").write_text(json.dumps(manifest))
+            missing = []
+            kit.check_hao_payload_manifests(root, missing)
+            self.assertEqual(missing, [])
+            build.write_bytes(b'{"libhao": "changed"}')
+            kit.check_hao_payload_manifests(root, missing)
+            self.assertTrue(any("payload-manifest hash mismatch" in item
+                                and "build.json" in item for item in missing))
+
+    def test_payload_manifest_missing_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = []
+            kit.check_hao_payload_manifests(Path(tmp), missing)
+            self.assertTrue(any("payload-manifest" in item for item in missing))
+
     def test_incomplete_kit_is_recorded_and_refused_without_flag(self):
         with tempfile.TemporaryDirectory() as tmp:
             inputs = Path(tmp) / "inputs"
