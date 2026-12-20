@@ -77,6 +77,35 @@ class FetchTest(unittest.TestCase):
 
 
 class KitTest(unittest.TestCase):
+    def test_overlay_plan_checks_staged_hashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "overlay-files/usr/lib/hao/libhao.dylib"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"new runtime")
+            plan = {"format": 1, "steps": [{"files": [{
+                "path": "usr/lib/hao/libhao.dylib",
+                "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}]}]}
+            (root / "overlay-plan.json").write_text(json.dumps(plan))
+            missing = []
+            kit.check_overlay_plan(root, missing)
+            self.assertEqual(missing, [])
+            source.write_bytes(b"changed runtime")
+            kit.check_overlay_plan(root, missing)
+            self.assertTrue(any("hash mismatch" in item for item in missing))
+
+    def test_overlay_plan_rejects_escape_and_missing_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = []
+            kit.check_overlay_plan(root, missing)
+            self.assertTrue(missing)
+            (root / "overlay-plan.json").write_text(json.dumps({
+                "format": 1, "steps": [{"files": [{"path": "../outside", "sha256": "0" * 64}]}]}))
+            missing = []
+            kit.check_overlay_plan(root, missing)
+            self.assertTrue(any("invalid overlay path" in item for item in missing))
+
     def test_incomplete_kit_is_recorded_and_refused_without_flag(self):
         with tempfile.TemporaryDirectory() as tmp:
             inputs = Path(tmp) / "inputs"
@@ -175,6 +204,14 @@ class IconFixupGateTest(unittest.TestCase):
             (src / "kext-provenance.json").write_text(
                 json.dumps({"Lilu.kext": {"kind": "prebuilt"}}))
         (hk / "kit.json").write_text("{}")
+        overlay = hk / "overlay-files" / "usr/share/test-overlay"
+        overlay.parent.mkdir(parents=True)
+        overlay.write_bytes(b"synthetic overlay")
+        (hk / "overlay-plan.json").write_text(json.dumps({
+            "format": 1, "steps": [{"files": [{
+                "path": "usr/share/test-overlay",
+                "sha256": hashlib.sha256(overlay.read_bytes()).hexdigest()
+            }]}]}))
         (hk / "assembly-source" / "golden-assemble.sh").write_text("#!/bin/sh\n")
         (hk / "py-x86_64" / "bin" / "python3.12").write_text("x")
         (hk / "hooks" / "01-darwin27-kernel" / "prelinked"

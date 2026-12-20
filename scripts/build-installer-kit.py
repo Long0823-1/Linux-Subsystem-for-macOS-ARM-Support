@@ -221,6 +221,29 @@ def sha256(path):
     return h.hexdigest()
 
 
+def check_overlay_plan(hao_kit, missing):
+    """Verify the installer overlay inputs against the assembly plan."""
+    plan_path = hao_kit / "overlay-plan.json"
+    try:
+        plan = json.loads(plan_path.read_text())
+        steps = plan["steps"]
+        if plan.get("format") != 1 or not isinstance(steps, list) or not steps:
+            raise ValueError("invalid plan format or steps")
+        for step in steps:
+            files = step["files"]
+            if not isinstance(files, list):
+                raise ValueError("invalid files list")
+            for entry in files:
+                rel = Path(entry["path"])
+                if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+                    raise ValueError("invalid overlay path")
+                source = hao_kit / "overlay-files" / rel
+                if not source.is_file() or sha256(source) != entry["sha256"]:
+                    missing.append(f"hao-kit overlay-plan hash mismatch: {rel}")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        missing.append(f"hao-kit overlay-plan invalid: {exc}")
+
+
 def stage_file(src, dst, link=False):
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists():
@@ -528,6 +551,7 @@ def main(argv=None):
 
     if args.hao_kit:
         hao_kit = Path(args.hao_kit).expanduser()
+        check_overlay_plan(hao_kit, missing)
         for rel in ("kit.json", "assembly-source/golden-assemble.sh",
                     "py-x86_64/bin/python3.12", "hooks", "post"):
             if not (hao_kit / rel).exists():
