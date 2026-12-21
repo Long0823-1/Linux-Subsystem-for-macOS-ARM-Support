@@ -1,0 +1,229 @@
+Legacy bind EOF, absolute-0 vtable, guest variadic provider, Electron argv injection.
+
+Measured on GoldenGate run 37 (2026-12-21):
+
+1. src/macho.c: ld64 omits the DONE opcode when a legacy bind stream
+   ends exactly at its declared bound (VLC's Sparkle and several VLC
+   plugins end in DO_BIND, no DONE, no padding; real dyld accepts).
+   Hao refused Sparkle ("missing DONE opcode"), so libmacosx_plugin's
+   dependency closure was refused and VLC fell back to the Lua CLI.
+   Accept end-of-stream after a completed action for every legacy
+   stream, as rebase already did; trailing state opcodes still refuse.
+   Weakening Sparkle in a bundle copy proved the GUI then renders.
+
+2. src/runtime.c: __objc_empty_vtable is absolute 0 in libobjc;
+   dlsym returns NULL, so hao bound 358 VLC imports to an unresolved
+   trap. Bind it to 0 as found.
+
+3. src/interpose.c: variadic interposers abort when the provider is
+   the guest main image (arm64 Ruby rb_struct_define/rb_funcall from
+   dlopened extensions; ARM64 Homebrew's portable ruby). Tail-jump to
+   the guest definition with registers/stack untouched.
+
+4. src/main.c: hao stub argv injection from the root-owned
+   /Library/Application Support/LSM/hao-app-launch-args written by the
+   LSM preparer, so Finder/open Electron launches get
+   --js-flags=--jitless (and --no-sandbox for VS Code, whose sandboxed
+   renderer brk-crashes under HaoExec).
+
+Apply on top of hao-runtime HEAD + sdk26/narrowret/avx512/app-identities/
+export-trie patches, then rebuild libhao and regenerate kit/toolchain.
+Not yet built: no macOS build host was available in the 2026-12-21
+session (Tahoe untouched per instruction, no CLT in the guest), so
+this patch is unbuilt/unverified until the next libhao rebuild.
+
+diff --git a/src/interpose.c b/src/interpose.c
+index c1ea28f..dd66a2a 100644
+--- a/src/interpose.c
++++ b/src/interpose.c
+@@ -173,13 +173,33 @@ static void call_with_va(hao_thread *t, void *fn, int nfixed, int nprefix, uint6
+     c->x[0] = out[0];
+ }
+ 
++/* Variadic interposers bridge to a native provider. When the provider
++ * is the guest main image itself (e.g. arm64 Ruby's rb_struct_define /
++ * rb_funcall, called from a dlopened guest extension), there is no
++ * native symbol: tail-jump to the guest definition instead, with the
++ * guest argument registers and stack slots untouched. Returns true
++ * when the call was redirected. */
++static bool guest_variadic_redirect(hao_thread *t, const char *name)
++{
++    uint64_t addr = 0;
++    int ord = 0;
++    const char *imp = NULL;
++    if (!hao_main_image) return false;
++    if (hao_image_export_info(hao_main_image, name, &addr, &ord, &imp)
++            != HAO_EXPORT_ADDR || !addr)
++        return false;
++    t->cpu.pc = addr;
++    return true;
++}
++
+ static void trap_vararg(hao_thread *t, uint64_t idx)
+ {
+     const vararg_map *m = &varargs[idx];
+     static void *cache[sizeof varargs / sizeof *varargs];
+     static const hao_fmtattr *fcache[sizeof varargs / sizeof *varargs];
+     if (!cache[idx]) cache[idx] = dlsym(RTLD_DEFAULT, m->vname);
+-    if (!cache[idx]) { HAO_LOG(0, "no native %s for %s\n", m->vname, m->name); abort(); }
++    if (!cache[idx]) { if (guest_variadic_redirect(t, m->name)) return;
++        HAO_LOG(0, "no native %s for %s\n", m->vname, m->name); abort(); }
+     const hao_fmtattr *fa = m->nprefix ? NULL : entry_fmt(&fcache[idx], m->name, m->nfixed, false);
+     hao_fmtfix fx = {0};
+     uint64_t fv = fa ? hao_fmt_fix(fa->kind, t->cpu.x[fa->fmt], &fx) : 0;
+@@ -193,7 +213,8 @@ static void trap_vlist(hao_thread *t, uint64_t idx)
+     static void *cache[sizeof vlists / sizeof *vlists];
+     static const hao_fmtattr *fcache[sizeof vlists / sizeof *vlists];
+     if (!cache[idx]) cache[idx] = dlsym(RTLD_DEFAULT, m->name + 1);
+-    if (!cache[idx]) { HAO_LOG(0, "native %s not found\n", m->name + 1); abort(); }
++    if (!cache[idx]) { if (guest_variadic_redirect(t, m->name)) return;
++        HAO_LOG(0, "native %s not found\n", m->name + 1); abort(); }
+     const hao_fmtattr *fa = entry_fmt(&fcache[idx], m->name, m->va_index, true);
+     hao_fmtfix fx = {0};
+     uint64_t fv = fa ? hao_fmt_fix(fa->kind, t->cpu.x[fa->fmt], &fx) : 0;
+@@ -214,7 +235,8 @@ static void trap_intvar(hao_thread *t, uint64_t idx)
+     const intvar_map *m = &intvars[idx];
+     static void *cache[sizeof intvars / sizeof *intvars];
+     if (!cache[idx]) cache[idx] = dlsym(RTLD_DEFAULT, m->name + 1);
+-    if (!cache[idx]) { HAO_LOG(0, "native %s not found\n", m->name + 1); abort(); }
++    if (!cache[idx]) { if (guest_variadic_redirect(t, m->name)) return;
++        HAO_LOG(0, "native %s not found\n", m->name + 1); abort(); }
+     hao_cpu *c = &t->cpu;
+     uint64_t a[9] = {0};
+     for (int k = 0; k < m->nfixed; k++) a[k] = c->x[k];
+@@ -289,7 +311,8 @@ static void trap_gvar(hao_thread *t, uint64_t idx)
+     if (!cache[idx]) {
+         const char *sym = m->name + 1;
+         cache[idx] = dlsym(RTLD_DEFAULT, sym);
+-        if (!cache[idx]) { HAO_LOG(0, "native %s not found\n", sym); abort(); }
++        if (!cache[idx]) { if (guest_variadic_redirect(t, m->name)) return;
++        HAO_LOG(0, "native %s not found\n", sym); abort(); }
+     }
+     const hao_fmtattr *fa = entry_fmt(&fcache[idx], m->name, m->nfixed, false);
+     if (fa && fa->kind != 'o' && fa->kind != 's' && fa->kind != 'W' && gvar_typed(t, cache[idx], m, fa, gvar_narrow[idx])) return;
+diff --git a/src/macho.c b/src/macho.c
+index 4830673..a51e72f 100644
+--- a/src/macho.c
++++ b/src/macho.c
+@@ -975,10 +975,13 @@ static int legacy_stream(hao_image *img, const uint8_t *data, uint32_t size, int
+             }
+             off += 8 + skip;
+         }
+-        /* Legacy rebase streams can end at the declared byte bound after
+-         * the last action. A state opcode or zero-count action still needs
+-         * a terminator; bind and lazy records keep their own DONE rules. */
+-        if (mode == LEGACY_REBASE && p == end) done = true;
++        /* Legacy streams can end at the declared byte bound after the
++         * last action: ld64 omits the DONE opcode when a bind stream
++         * ends exactly there (measured: VLC's Sparkle and several VLC
++         * plugins, whose bind streams end in DO_BIND with no DONE and
++         * no padding; real dyld accepts them). A state opcode or
++         * zero-count action still needs a terminator. */
++        if (p == end) done = true;
+     }
+     if (size && !done) DERR("missing DONE opcode");
+     return 0;
+diff --git a/src/main.c b/src/main.c
+index 8e4e72f..7c2d941 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -1110,6 +1110,60 @@ static int refuse(const char *exe, const char *fmt, ...)
+     return 126;
+ }
+ 
++
++/* LSM Electron launch-argument injection. The LSM preparer records
++ * per-app switches (e.g. --js-flags=--jitless, and --no-sandbox for
++ * VS Code) in a root-owned tab-separated file:
++ *   <absolute executable path>\t<arg>[\t<arg>...]
++ * Finder/open launches get the same flags the LSM launcher script
++ * passes. Only the exact executable path matches, arguments already
++ * present are not duplicated (the tagged-pointer re-exec passes
++ * through here twice), and a file that is not root-owned, is a
++ * symlink, or is group/world-writable is ignored. */
++#define HAO_LAUNCH_ARGS_PATH "/Library/Application Support/LSM/hao-app-launch-args"
++static char **launch_args_inject(const char *exe, int *argc_io, char **argv)
++{
++    struct stat st;
++    if (lstat(HAO_LAUNCH_ARGS_PATH, &st) != 0 || !S_ISREG(st.st_mode) ||
++        st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH)) ||
++        st.st_size <= 0 || st.st_size > 65536)
++        return argv;
++    FILE *f = fopen(HAO_LAUNCH_ARGS_PATH, "r");
++    if (!f) return argv;
++    char canonical[MAXPATHLEN];
++    const char *self = realpath(exe, canonical) ? canonical : exe;
++    char line[4096], *found = NULL;
++    size_t selflen = strlen(self);
++    while (fgets(line, sizeof line, f)) {
++        if (!strncmp(line, self, selflen) && line[selflen] == '\t') {
++            found = strdup(line + selflen + 1);
++            break;
++        }
++    }
++    fclose(f);
++    if (!found) return argv;
++    char *extra[16];
++    int nextra = 0;
++    for (char *tok = strtok(found, "\t\n"); tok && nextra < 16;
++         tok = strtok(NULL, "\t\n")) {
++        if (strncmp(tok, "--", 2) != 0) continue;
++        bool present = false;
++        for (int i = 1; i < *argc_io; i++)
++            if (!strcmp(argv[i], tok)) present = true;
++        if (!present) extra[nextra++] = strdup(tok);
++    }
++    free(found);
++    if (!nextra) return argv;
++    char **out = malloc(sizeof(char *) * (*argc_io + nextra + 1));
++    if (!out) return argv;
++    out[0] = argv[0];
++    for (int i = 0; i < nextra; i++) out[1 + i] = extra[i];
++    for (int i = 1; i < *argc_io; i++) out[nextra + i] = argv[i];
++    *argc_io += nextra;
++    out[*argc_io] = NULL;
++    return out;
++}
++
+ int hao_self_main(int argc, char **argv, char **envp, char **apple)
+ {
+     char exe[1100], vpath[MAXPATHLEN], self[64];
+@@ -1131,6 +1185,7 @@ int hao_self_main(int argc, char **argv, char **envp, char **apple)
+     const char *kpath = exe;
+     for (char **a = apple; a && *a; a++)
+         if (!strncmp(*a, "executable_path=", 16) && (*a)[16]) { kpath = *a + 16; break; }
++    argv = launch_args_inject(kpath, &argc, argv);
+     const char *stage = getenv("HAO_SELF");
+     /* Programs that do not use ObjC (no libobjc/CoreFoundation/Foundation;
+      * hao-embed marks their stub with __TEXT,__hao_noreexec) need no
+diff --git a/src/runtime.c b/src/runtime.c
+index 62f11b4..8290e55 100644
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -5670,6 +5670,11 @@ uint64_t hao_resolve_import(hao_image *img, int ordinal, const char *name, bool
+         } else if (interposed(name, &a, true) || native_sym(h == MISSING_DEP ? RTLD_DEFAULT : h, name, true, &a) ||
+                    missing_swift_symbol(img, ordinal, h, name, &a)) goto out;
+     }
++    /* __objc_empty_vtable is an absolute symbol with value 0
++     * (.set __objc_empty_vtable, 0 in libobjc): dlsym returns NULL
++     * for it, indistinguishable from missing, but the correct bind
++     * is 0, not an unresolved trap in every class's vtable field. */
++    if (!strcmp(name, "__objc_empty_vtable")) { a = 0; goto out; }
+ unresolved:
+     *found = false;
+     unlock_loads();
+diff --git a/tests/loader/test_macho.c b/tests/loader/test_macho.c
+index 1c96c70..f7d3f17 100644
+--- a/tests/loader/test_macho.c
++++ b/tests/loader/test_macho.c
+@@ -207,7 +207,9 @@ static void legacy_tests(void)
+     legacy_case("length-terminated final rebase action",bounded_rebase,sizeof bounded_rebase,0,NULL,0,2,0);
+     BAD("trailing rebase state without DONE",0,"missing DONE",0x11,0x21,0,0x51,0x40);
+     BAD("trailing zero-count rebase without DONE",0,"missing DONE",0x11,0x21,0,0x51,0x50);
+-    BAD("bind without DONE",1,"missing DONE",0x30,0x40,'_','u',0,0x51,0x71,0,0x90);
++    static const uint8_t bounded_bind[]={0x30,0x40,'_','u',0,0x51,0x71,0,0x90};
++    legacy_case("length-terminated final bind action",bounded_bind,sizeof bounded_bind,1,NULL,0x1234,0,1);
++    BAD("trailing bind state without DONE",1,"missing DONE",0x30,0x40,'_','u',0,0x51,0x71,0,0x90,0x40,'_','v',0);
+     BAD("lazy record state reset",3,"segment not mapped",0x30,0x40,'_','u',0,0x71,0,0x90,0,0x90,0);
+     BAD("nonzero trailing bytes",0,"after DONE",0,0x11);
+     BAD("count bomb",0,"count exceeds",0x11,0x21,0,0x60,0xff,0xff,0xff,0xff,0x7f,0);
