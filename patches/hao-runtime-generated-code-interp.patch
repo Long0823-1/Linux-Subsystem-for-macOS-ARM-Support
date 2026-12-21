@@ -1,0 +1,342 @@
+Interpret guest-generated arm64 code instead of refusing it.
+
+Measured on GoldenGate run 39 (2026-12-21): Zed 1.33 renders and is
+stable with extensions moved aside, but the auto-installed html WASM
+extension aborts the process ~20 s after launch:
+hao_bridge_refused, target in guest-mapped executable memory,
+lr zed+0x1f5b7d0.
+
+Root cause: wasmtime JIT-compiles the extension's WASM to arm64 code
+in memory the guest mapped executable itself. hao classified the
+branch target as a native call (not a registered image), and
+bind_bare refused it fail-closed, because hao only JIT-translated
+registered images and must never run arm64 bytes as x86 code.
+
+Fix: run_loop classifies a target in the guest-generated executable
+ranges (interpose.c xr set) as guest code and interprets it with
+a64_step, fetching each instruction from the live mapping, stepping
+while pc stays in the range (bounded). It is never JIT-translated,
+cached or chained to, because the guest may rewrite the code or
+reuse the address for different code; interpretation sees the bytes
+as written. Leaving the range (a call into an image, a return, a
+native target) returns to run_loop classification. bind_bare still
+refuses generated code if it ever reaches the native bridge.
+hao_guest_vm_note invalidates the native-target cache whenever the
+generated ranges change, so a stale native plan cannot name an
+address that became generated code (or vice versa). The
+hao-generated-code-interp marker string is what the kit and
+toolchain gates check. tests/guest/generated-vm gains an exec mode:
+plain return, callback into image code, loop, in-place rewrite, and
+same-address reuse, all with native semantics.
+
+Verified: generated-vm jit/interp x library/raw PASS in the Tahoe
+build guest (lifetime, protect, remap, exec). Run 39 guest with the
+new libhao via a hao CLI copy: Zed auto-installed html 0.3.2,
+extension_host loaded it (wasm_host task 684 ms), test.html open,
+process alive and settling (~5% CPU) after 4 minutes, no new crash
+report (was: abort ~20 s). The managed Node.js child also runs
+under the new libhao (node --version 0.97 s; V8 JIT code is
+interpreted, so JS-heavy work is slow: 1e7-iteration loop 17 s).
+System libhao in run 39 is still the old sealed copy, so the
+extension was moved aside again there until the combined fresh
+install.
+
+Apply on top of hao-runtime HEAD + sdk26/narrowret-iconservices/
+narrowret-rendering/avx512-resume/app-identities/export-trie-empty-edge/
+vlc-electron-homebrew/videotoolbox-callback/bare-dlopen-runpath/
+image-16k-slide/probe-mask-query/gl-stackargs patches, then rebuild
+libhao and regenerate kit/toolchain.
+
+diff --git a/include/hao/runtime.h b/include/hao/runtime.h
+index 08541c6..6e0442e 100644
+--- a/include/hao/runtime.h
++++ b/include/hao/runtime.h
+@@ -772,8 +772,12 @@ void *hao_swift_float16_array(void);
+ void hao_swift_note_dispatch_thunk(const char *gname, uint64_t native);
+ int hao_swift_callee_stack_slots(uint64_t native);   /* SysV stack arguments past x6, x7 its code reads; -1 not shown */
+ /* interpose.c: a page the guest mapped or made executable itself (POSIX
+- * or Mach VM calls): arm64 code generated at run time, which hao does not run */
++ * or Mach VM calls): arm64 code generated at run time (a guest JIT, e.g.
++ * wasmtime in Zed's WASM extensions). run_loop interprets it; it is never
++ * JIT-translated or cached, because the guest may rewrite or reuse the
++ * address. hao_guest_exec_range also gives the containing range. */
+ bool hao_guest_exec_mapped(uint64_t a);
++bool hao_guest_exec_range(uint64_t a, uint64_t *lo, uint64_t *hi);
+ void hao_guest_vm_note(uint64_t a, uint64_t n, bool exec);   /* the guest mapped [a, a+n): executable or not */
+ void hao_interpose_fork_child(void);
+ static inline bool hao_swift_async_kind(char k) { return k == 'b' || k == 'h' || k == 'H' || k == 't' || k == 'T'; }
+diff --git a/src/bridge.c b/src/bridge.c
+index 118fc04..d1d4d8b 100644
+--- a/src/bridge.c
++++ b/src/bridge.c
+@@ -2079,9 +2079,10 @@ static int image_exec_at(uint64_t pc)
+ 
+ const char *hao_not_host_code(uint64_t pc)
+ {
+-    /* arm64 code the guest generated (a JIT): hao translates registered images only */
++    /* arm64 code the guest generated (a JIT): run_loop interprets it, so it
++     * must never be classified as a native target here */
+     if (hao_guest_exec_mapped(pc))
+-        return "the target is in memory the guest mapped executable itself (arm64 code generated at run time, which hao does not run)";
++        return "the target is in memory the guest mapped executable itself (arm64 code generated at run time, reached the native bridge)";
+     /* a native image's segment first (no kernel call); hao's own code areas and generated code have none */
+     int ie = hao_image_for_code(pc) ? -1 : image_exec_at(pc);
+     __atomic_fetch_add(ie >= 0 ? &st_host_by_image : &st_host_by_kernel, 1, __ATOMIC_RELAXED);
+diff --git a/src/interpose.c b/src/interpose.c
+index dd66a2a..cf485d5 100644
+--- a/src/interpose.c
++++ b/src/interpose.c
+@@ -458,9 +458,13 @@ static void trap_vfork(hao_thread *t, uint64_t a)
+     t->cpu.x[0] = (uint64_t)(int64_t)fork();
+ }
+ 
+-/* ---- memory the guest maps executable holds arm64 code (a JIT's output).
+- * hao translates only registered images, so a call there must not run as
+- * x86 code: bind_bare (bridge.c) refuses targets in these ranges. Sorted,
++/* ---- memory the guest maps executable holds arm64 code (a JIT's output,
++ * e.g. wasmtime compiling a Zed WASM extension). It must not run as x86
++ * code, and it is not a registered image hao may JIT-translate and cache:
++ * the guest may rewrite it or reuse the address for other code. run_loop
++ * (runtime.c) therefore interprets it, fetching each instruction from the
++ * live mapping; bind_bare (bridge.c) still refuses it if it ever reaches
++ * the native bridge. Sorted,
+  * disjoint [lo, hi); written by the guest's POSIX and Mach VM calls, read on a
+  * first call of a bare address. Neither path runs in a signal handler. */
+ typedef struct { uint64_t lo, hi; } xrange;
+@@ -493,6 +497,13 @@ void hao_guest_vm_note(uint64_t a, uint64_t n, bool exec)
+     uint64_t lo = a & ~(uint64_t)4095, hi = (a + n + 4095) & ~(uint64_t)4095;
+     hao_crit_enter();
+     pthread_mutex_lock(&xr_lock);
++    /* An address that becomes (or stops being) guest generated code changes
++     * what a branch to it means: native-target cache entries for it, made
++     * under the old meaning, must not be used again (runtime.c). A plain
++     * data mapping that touches no generated range changes nothing. */
++    bool touches = exec;
++    for (size_t k = 0; !touches && k < nxr; k++)
++        if (xr[k].lo < hi && xr[k].hi > lo) touches = true;
+     xr_cut(lo, hi);
+     if (exec) {
+         if (nxr == capxr) { capxr = capxr ? 2 * capxr : 16; xr = hao_alloc_check(realloc(xr, capxr * sizeof *xr), "guest executable ranges"); }
+@@ -503,10 +514,11 @@ void hao_guest_vm_note(uint64_t a, uint64_t n, bool exec)
+         nxr++;
+     }
+     pthread_mutex_unlock(&xr_lock);
++    if (touches) hao_ncache_invalidate();
+     hao_crit_leave();
+ }
+ 
+-bool hao_guest_exec_mapped(uint64_t a)
++bool hao_guest_exec_range(uint64_t a, uint64_t *rlo, uint64_t *rhi)
+ {
+     bool r = false;
+     hao_crit_enter();
+@@ -516,13 +528,23 @@ bool hao_guest_exec_mapped(uint64_t a)
+         size_t mid = (lo + hi) / 2;
+         if (xr[mid].hi <= a) lo = mid + 1;
+         else if (xr[mid].lo > a) hi = mid;
+-        else { r = true; break; }
++        else { r = true; if (rlo) *rlo = xr[mid].lo; if (rhi) *rhi = xr[mid].hi; break; }
+     }
+     pthread_mutex_unlock(&xr_lock);
+     hao_crit_leave();
+     return r;
+ }
+ 
++bool hao_guest_exec_mapped(uint64_t a)
++{
++    return hao_guest_exec_range(a, NULL, NULL);
++}
++
++/* Kit completeness gates check for this marker so a payload built
++ * without generated-code interpretation cannot look complete. */
++__attribute__((used, section("__TEXT,__hao_gencode")))
++static const char hao_generated_code_interp_marker[] = "hao-generated-code-interp";
++
+ /* A remap can cover several regions, including a generated-code range whose
+  * execute permission was temporarily removed. Preserve that ownership in the
+  * new view even when its current protection is not executable. */
+diff --git a/src/runtime.c b/src/runtime.c
+index acc457f..71bf01a 100644
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -1223,6 +1223,8 @@ static void run_loop(void *arg)
+         uint64_t target, x1;
+         const hao_plan *plan;
+         bool native = true;
++        bool generated = false;   /* guest-generated arm64 code: interpreted below */
++        uint64_t gen_lo = 0, gen_hi = 0;
+         seg->nc_hit = false;
+         seg->nc_key = 0;
+         if (ncache_get(t, pc, &target, &x1, &plan)) {   /* what the classification below found last time */
+@@ -1235,7 +1237,21 @@ static void run_loop(void *arg)
+             seg->nc_plan = plan;
+             seg->nc_target = target;
+         } else if (hao_is_trap(pc) || !hao_image_for_code(pc)) {
+-            if (!hao_is_trap(pc)) {
++            if (!hao_is_trap(pc) && hao_guest_exec_range(pc, &gen_lo, &gen_hi)) {
++                /* Arm64 code the guest generated at run time (a JIT: wasmtime
++                 * in Zed's WASM extensions, libffi closures). Not a native
++                 * target and not a registered image: the guest may rewrite
++                 * it or reuse the address, so no translation of it may be
++                 * cached or chained to. Interpret it from the live mapping
++                 * (below); a stale native-target entry cannot name it,
++                 * because hao_guest_vm_note invalidates that cache whenever
++                 * the generated ranges change. */
++                static int noted;
++                if (!__atomic_exchange_n(&noted, 1, __ATOMIC_RELAXED))
++                    HAO_LOG(1, "generated code at %#llx interpreted (guest JIT)\n", (unsigned long long)pc);
++                generated = true;
++                native = false;
++            } else if (!hao_is_trap(pc)) {
+                 if (!chain_from) chain_gen = __atomic_load_n(&hao_ncache_gen, __ATOMIC_ACQUIRE);   /* before any lookup */
+                 uint64_t g = hao_guest_of_entry(pc);
+                 if (g) {                              /* guest calling a guest function via its thunk */
+@@ -1278,7 +1294,25 @@ static void run_loop(void *arg)
+             continue;
+         }
+         int st;
+-        if (hao_use_jit) {
++        if (generated || !hao_use_jit) {
++            /* Interpret. For generated code, keep stepping while pc stays in
++             * its range (bounded, so run_loop reclassifies regularly); each
++             * instruction is fetched from the live mapping, so a rewrite or
++             * address reuse is seen as the guest wrote it. Leaving the range
++             * (a call into an image, a return, a native target) returns to
++             * run_loop's classification. */
++            unsigned budget = generated ? 65536 : 1;
++            do {
++                /* a64_step advances cpu.pc before the instruction's memory
++                 * accesses: a signal handler gets this pc instead */
++                c->host_scratch[HAO_SCRATCH_HELPER] = c->pc;
++                c->host_scratch[HAO_SCRATCH_IN_GUEST] = 1;
++                st = a64_step(c);
++                t->steps++;
++            } while (--budget && (st == HAO_EXIT_NONE || st == HAO_EXIT_BRANCH) &&
++                     c->pc >= gen_lo && c->pc < gen_hi);
++            c->host_scratch[HAO_SCRATCH_IN_GUEST] = c->host_scratch[HAO_SCRATCH_HELPER] = 0;
++        } else if (hao_use_jit) {
+             st = hao_jit_run_block(t);
+             t->blocks++;
+             if (__builtin_expect(t->eh_direct, 0)) {   /* what hao_native_from_code left: as after native_step above */
+@@ -1290,14 +1324,6 @@ static void run_loop(void *arg)
+                 }
+                 if (t->eh_resume) hao_eh_resume_native(t);
+             }
+-        } else {
+-            /* a64_step advances cpu.pc before the instruction's memory
+-             * accesses: a signal handler gets this pc instead */
+-            c->host_scratch[HAO_SCRATCH_HELPER] = pc;
+-            c->host_scratch[HAO_SCRATCH_IN_GUEST] = 1;
+-            st = a64_step(c);
+-            c->host_scratch[HAO_SCRATCH_IN_GUEST] = c->host_scratch[HAO_SCRATCH_HELPER] = 0;
+-            t->steps++;
+         }
+         switch (st) {
+         case HAO_EXIT_NONE: case HAO_EXIT_BRANCH: break;
+diff --git a/tests/guest/generated-vm.c b/tests/guest/generated-vm.c
+index 0123e79..64975cd 100644
+--- a/tests/guest/generated-vm.c
++++ b/tests/guest/generated-vm.c
+@@ -56,6 +56,58 @@ static kern_return_t map_vm(mach_port_t task, mach_vm_address_t *a, mach_vm_size
+ #define mach_vm_allocate allocate_vm
+ #define mach_vm_map map_vm
+ static void check(int yes, const char *what) { if (!yes) { fprintf(stderr, "FAIL %s\n", what); exit(2); } }
++static int forty_one(void) { return 41; }
++
++/* Generated code must run with native semantics (hao interprets it):
++ * a plain return, a callback into image code, a loop, a rewrite of the
++ * code in place, and reuse of the same address for different code. A
++ * cached translation would fail the last two. */
++static int exec_generated(void)
++{
++    size_t n = (size_t)getpagesize();
++    unsigned *a = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    check(a != MAP_FAILED, "exec allocate");
++    unsigned code[] = {0x52800540, 0xd65f03c0}; /* mov w0,#42; ret */
++    memcpy(a, code, sizeof code);
++    sys_icache_invalidate(a, sizeof code);
++    check(mprotect(a, n, PROT_READ | PROT_EXEC) == 0, "exec protect");
++    check(((int (*)(void))a)() == 42, "exec result 42");
++
++    check(mprotect(a, n, PROT_READ | PROT_WRITE) == 0, "exec rewrite protect");
++    unsigned cb[] = {0xa9bf7bfd, 0x910003fd, 0xd63f0000, 0x11000400, 0xa8c17bfd, 0xd65f03c0};
++    /* stp x29,x30,[sp,#-16]!; mov x29,sp; blr x0; add w0,w0,#1; ldp x29,x30,[sp],#16; ret */
++    memcpy(a, cb, sizeof cb);
++    sys_icache_invalidate(a, sizeof cb);
++    check(mprotect(a, n, PROT_READ | PROT_EXEC) == 0, "exec callback protect");
++    check(((int (*)(void *))a)((void *)forty_one) == 42, "exec callback 42");
++
++    check(mprotect(a, n, PROT_READ | PROT_WRITE) == 0, "exec loop protect");
++    unsigned loop[] = {0x52800000, 0x52800c81, 0x0b010000, 0x71000421, 0x54ffffc1, 0xd65f03c0};
++    /* mov w0,#0; mov w1,#100; add w0,w0,w1; subs w1,w1,#1; b.ne loop; ret */
++    memcpy(a, loop, sizeof loop);
++    sys_icache_invalidate(a, sizeof loop);
++    check(mprotect(a, n, PROT_READ | PROT_EXEC) == 0, "exec loop exec");
++    check(((int (*)(void))a)() == 5050, "exec loop 5050");
++
++    check(mprotect(a, n, PROT_READ | PROT_WRITE) == 0, "exec patch protect");
++    a[0] = 0x52800560; /* mov w0,#43 */
++    a[1] = 0xd65f03c0; /* ret */
++    sys_icache_invalidate(a, 8);
++    check(mprotect(a, n, PROT_READ | PROT_EXEC) == 0, "exec patch exec");
++    check(((int (*)(void))a)() == 43, "exec rewritten 43");
++
++    check(munmap(a, n) == 0, "exec munmap");
++    unsigned *b = mmap(a, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
++    check(b == a, "exec reuse address");
++    unsigned code44[] = {0x52800580, 0xd65f03c0}; /* mov w0,#44; ret */
++    memcpy(b, code44, sizeof code44);
++    sys_icache_invalidate(b, sizeof code44);
++    check(mprotect(b, n, PROT_READ | PROT_EXEC) == 0, "exec reuse protect");
++    check(((int (*)(void))b)() == 44, "exec reused 44");
++    check(munmap(b, n) == 0, "exec cleanup");
++    puts("generated code exec PASS");
++    return 0;
++}
+ static void owned(mach_vm_address_t p, int want, const char *what)
+ {
+     int got = generated_owned(p);
+@@ -65,6 +117,7 @@ int main(int argc, char **argv)
+ {
+     setbuf(stdout, NULL);
+     raw_calls = argc > 2 && !strcmp(argv[2], "raw");
++    if (argc > 1 && !strcmp(argv[1], "exec")) return exec_generated();
+     if (argc > 1 && !strcmp(argv[1], "lifetime-guest"))
+         check(generated_owned(0) == 0, "native observer resolved runtime query");
+     if (argc > 1 && !strcmp(argv[1], "lifetime-native"))
+diff --git a/tests/guest/generated-vm.sh b/tests/guest/generated-vm.sh
+index 77c55b2..4c3ddc1 100755
+--- a/tests/guest/generated-vm.sh
++++ b/tests/guest/generated-vm.sh
+@@ -1,7 +1,7 @@
+ #!/bin/sh
+-# Mach VM executable ownership and fail-closed generated ARM calls. Native ARM
+-# runs the authored instructions; hao must refuse them explicitly, never run
+-# them as Intel instructions. No generated-code execution support is claimed.
++# Mach VM executable ownership and generated ARM calls. Native ARM runs the
++# authored instructions; hao interprets them (never as Intel instructions,
++# never JIT-cached: the guest may rewrite or reuse the address).
+ set -eu
+ here=$(cd "$(dirname "$0")" && pwd)
+ repo=$(cd "$here/../.." && pwd)
+@@ -28,16 +28,11 @@ for mode in native jit interp; do
+     timeout -s KILL "$T" "$@" "$lifetime" "$api" >"$OUT/$mode-$api-lifetime.out" 2>&1
+     grep -q 'Mach VM lifetime PASS' "$OUT/$mode-$api-lifetime.out"
+     for call in protect remap; do
+-        rc=0
+-        timeout -s KILL "$T" "$@" "$call" "$api" >"$OUT/$mode-$api-$call.out" 2>&1 || rc=$?
+-        if [ "$mode" = native ]; then
+-            test "$rc" = 0
+-            grep -q 'result=42' "$OUT/$mode-$api-$call.out"
+-        else
+-            test "$rc" = 134
+-            grep -q 'arm64 code generated at run time, which hao does not run' "$OUT/$mode-$api-$call.out"
+-        fi
++        timeout -s KILL "$T" "$@" "$call" "$api" >"$OUT/$mode-$api-$call.out" 2>&1
++        grep -q 'result=42' "$OUT/$mode-$api-$call.out"
+     done
++    timeout -s KILL "$T" "$@" exec "$api" >"$OUT/$mode-$api-exec.out" 2>&1
++    grep -q 'generated code exec PASS' "$OUT/$mode-$api-exec.out"
+     echo "$mode/$api: PASS lifetime and generated calls"
+ done
+ done
