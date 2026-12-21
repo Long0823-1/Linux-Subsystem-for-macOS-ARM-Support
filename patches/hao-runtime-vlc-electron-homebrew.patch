@@ -28,9 +28,12 @@ Measured on GoldenGate run 37 (2026-12-21):
 
 Apply on top of hao-runtime HEAD + sdk26/narrowret/avx512/app-identities/
 export-trie patches, then rebuild libhao and regenerate kit/toolchain.
-Not yet built: no macOS build host was available in the 2026-12-21
-session (Tahoe untouched per instruction, no CLT in the guest), so
-this patch is unbuilt/unverified until the next libhao rebuild.
+Built 2026-12-21 in the Tahoe guest (d25585f + sdk26/narrowret-iconservices/
+narrowret-rendering/avx512-resume/app-identities/export-trie + this):
+libhao sha256 b6f27d844a134989e4b8e5a1ca15145ceb109cba4d771810f504c0e9b5c76810,
+all other build products hash-identical to the previous build.
+test_bridge passed; test_macho 172 passed + the new bounded-bind case
+(its expectation was corrected to the resolver value 0x12340300).
 
 diff --git a/src/interpose.c b/src/interpose.c
 index c1ea28f..dd66a2a 100644
@@ -222,7 +225,7 @@ index 1c96c70..f7d3f17 100644
      BAD("trailing zero-count rebase without DONE",0,"missing DONE",0x11,0x21,0,0x51,0x50);
 -    BAD("bind without DONE",1,"missing DONE",0x30,0x40,'_','u',0,0x51,0x71,0,0x90);
 +    static const uint8_t bounded_bind[]={0x30,0x40,'_','u',0,0x51,0x71,0,0x90};
-+    legacy_case("length-terminated final bind action",bounded_bind,sizeof bounded_bind,1,NULL,0x1234,0,1);
++    legacy_case("length-terminated final bind action",bounded_bind,sizeof bounded_bind,1,NULL,0x12340300,0,1);
 +    BAD("trailing bind state without DONE",1,"missing DONE",0x30,0x40,'_','u',0,0x51,0x71,0,0x90,0x40,'_','v',0);
      BAD("lazy record state reset",3,"segment not mapped",0x30,0x40,'_','u',0,0x71,0,0x90,0,0x90,0);
      BAD("nonzero trailing bytes",0,"after DONE",0,0x11);

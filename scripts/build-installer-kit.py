@@ -201,6 +201,26 @@ def check_libhao_export_trie(path, label, missing):
             "regenerate the payload + toolchain libhao)")
 
 
+# VLC/Electron/Homebrew fix (patches/hao-runtime-vlc-electron-
+# homebrew.patch): legacy bind streams may end at the declared bound
+# without DONE (Sparkle), __objc_empty_vtable binds to absolute 0, and
+# the hao stub injects Electron launch args from hao-app-launch-args.
+# A libhao without these strings breaks VLC GUI and Finder/open
+# Electron launches, so it must not look complete.
+VLC_ELECTRON_MARKERS = (b"hao-app-launch-args", b"__objc_empty_vtable")
+
+
+def check_libhao_vlc_electron(path, label, missing):
+    blob = path.read_bytes()
+    for marker in VLC_ELECTRON_MARKERS:
+        if marker not in blob:
+            missing.append(
+                f"{label} VLC/Electron/Homebrew fix "
+                f"({marker.decode()} absent; rebuild hao-runtime with "
+                "patches/hao-runtime-vlc-electron-homebrew.patch and "
+                "regenerate the payload + toolchain libhao)")
+
+
 def check_libhao_narrowret(path, label, missing):
     """Append a missing entry per narrowret symbol absent from path."""
     blob = path.read_bytes()
@@ -557,6 +577,7 @@ def main(argv=None):
             libhao_checked.append(str(libhao))
             check_libhao_narrowret(libhao, "hao_runtime libhao", missing)
             check_libhao_export_trie(libhao, "hao_runtime libhao", missing)
+            check_libhao_vlc_electron(libhao, "hao_runtime libhao", missing)
     # The artifacts copy alone is not enough: in --recovery-only mode
     # artifacts carries only prelinked/, so an absent artifacts libhao
     # used to let the narrowret gate pass silently. The hao-kit check
@@ -654,6 +675,7 @@ def main(argv=None):
             check_libhao_narrowret(libhao, f"hao-kit {rel}", missing)
             check_libhao_app_identity(libhao, f"hao-kit {rel}", missing)
             check_libhao_export_trie(libhao, f"hao-kit {rel}", missing)
+            check_libhao_vlc_electron(libhao, f"hao-kit {rel}", missing)
         # Codeid carrier gate: the Security.framework requirement
         # bridge lives in the codeid_carrier artifact injected into
         # the OS cryptex dyld cache at assembly time, NOT in the hao
@@ -826,6 +848,8 @@ def main(argv=None):
                                           "arm64-toolchain libhao", missing)
                 check_libhao_export_trie(tc_libhao,
                                          "arm64-toolchain libhao", missing)
+                check_libhao_vlc_electron(tc_libhao,
+                                          "arm64-toolchain libhao", missing)
             tc_codeid = tc / "build" / "libhao_codeid.a"
             if tc_codeid.is_file():
                 check_libhao_app_identity(tc_codeid,
@@ -878,6 +902,8 @@ def main(argv=None):
         "optional_cache": optional_cache,
         "libhao_narrowret_checked": libhao_checked,
         "libhao_export_trie_checked": [
+            p for p in libhao_checked if p.endswith("libhao.dylib")],
+        "libhao_vlc_electron_homebrew_checked": [
             p for p in libhao_checked if p.endswith("libhao.dylib")],
         "reims_kext_reasons": reims_kext_reasons,
         "files": [
