@@ -1,0 +1,145 @@
+PIE image and dyld-cache slides are 16 KiB aligned.
+
+Measured on GoldenGate run 38 (2026-12-21): VS Code 1.151 embeds
+(14 members) and launches through open with the injected jitless
+switches, but the renderer dies with EXC_BREAKPOINT code 5 (brk) --
+also on direct launch, explicit jitless+no-sandbox, and
+--disable-gpu. The same build rendered on run 37 when the slide
+happened to be 16 KiB aligned.
+
+Root cause: hao reserved PIE images with a plain host mmap, so the
+slide was only 4 KiB aligned. dyld slides arm64 images by a
+multiple of the 16 KiB arm64 page, and guest code relies on it:
+V8's ThreadIsolation protect CHECKs that its trusted-data page (a
+16 KiB-aligned global in Electron Framework) is 16 KiB aligned at
+run time and brk-crashes the renderer otherwise.
+
+Fix: reserve_pie over-allocates by GUEST_PAGE-PAGE, keeps the span
+whose slide is a multiple of 16 KiB, and returns the misaligned
+head and tail. The dyld shared cache reservation in dsc.c gets the
+same treatment (try the unslid address, reject a misaligned slide,
+else over-allocate), since cache code CHECKs its page-aligned
+globals the same way. test_macho now asserts every loaded image
+slide is 16 KiB aligned. The hao-image-16k-slide marker string is
+what the kit and toolchain gates check.
+
+Verified so far: test_macho 173 passed, 0 failed with the new
+assertion. Guest VS Code rendering is verified on the combined
+fresh install (see validation record), not by this patch alone.
+
+Apply on top of hao-runtime HEAD + sdk26/narrowret-iconservices/
+narrowret-rendering/avx512-resume/app-identities/export-trie-empty-edge/
+vlc-electron-homebrew/videotoolbox-callback/bare-dlopen-runpath
+patches, then rebuild libhao and regenerate kit/toolchain.
+Built 2026-12-21 in the Tahoe guest as part of the combined rebuild (d25585f + full stack incl. videotoolbox-callback, bare-dlopen-runpath, image-16k-slide, probe-mask-query):
+libhao sha256 8ba531eb22411a447c621a626ac0f58709ea05ca9511569c0bf41358eabf9c3a,
+all other build products hash-identical to the previous build.
+
+diff --git a/src/dsc.c b/src/dsc.c
+index 8e0c9e0..7470667 100644
+--- a/src/dsc.c
++++ b/src/dsc.c
+@@ -178,9 +178,27 @@ static bool add_file(const char *path, bool main_file)
+     if (main_file) {
+         D.start = start;
+         D.size = size;
+-        void *want = (void *)(uintptr_t)D.start;
+-        void *r = mmap(want, D.size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+-        if (r == MAP_FAILED) { close(fd); return false; }
++        /* Slide by a multiple of the arm64 page size, as dyld does:
++         * cache code CHECKs 16 KiB alignment of its page-aligned
++         * globals the same way guest dylibs do (src/macho.c
++         * reserve_pie). Try the unslid address first, then anywhere
++         * with an aligned slide. */
++        void *r = mmap((void *)(uintptr_t)D.start, D.size, PROT_NONE,
++                       MAP_PRIVATE | MAP_ANON, -1, 0);
++        if (r != MAP_FAILED && ((uint64_t)(uintptr_t)r - D.start) & 0x3fff) {
++            munmap(r, D.size);
++            r = MAP_FAILED;
++        }
++        if (r == MAP_FAILED) {
++            if (D.size > UINT64_MAX - 0x3000) { close(fd); return false; }
++            char *span = mmap(NULL, D.size + 0x3000, PROT_NONE,
++                              MAP_PRIVATE | MAP_ANON, -1, 0);
++            if (span == MAP_FAILED) { close(fd); return false; }
++            uint64_t off = (D.start - (uint64_t)(uintptr_t)span) & 0x3fff;
++            r = span + off;
++            if (off) munmap(span, off);
++            if (off < 0x3000) munmap((char *)r + D.size, 0x3000 - off);
++        }
+         D.slide = (int64_t)((uint64_t)(uintptr_t)r - D.start);
+         if (hao_code_alias_wanted()) {
+             void *a = mmap(NULL, D.size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+diff --git a/src/macho.c b/src/macho.c
+index a51e72f..3ff3b82 100644
+--- a/src/macho.c
++++ b/src/macho.c
+@@ -38,6 +38,7 @@ static bool map_only;
+ #endif
+ 
+ #define PAGE 0x1000ull                  /* host (x86_64) page size; mmap granularity */
++#define GUEST_PAGE 0x4000ull            /* arm64 page size; dyld slides images by a multiple of it */
+ #define MAX_FAT_ARCHS 64
+ #define MAX_SEGS 255                    /* dyld's limit */
+ #define MAX_VMSIZE (1ull << 40)
+@@ -1322,6 +1323,33 @@ static void map_island_room(hao_image *img, uint64_t room, bool reserved)
+     img->isl_hi = img->isl_lo + room;
+ }
+ 
++/* Kit completeness gates check for this marker so a payload built
++ * without the 16 KiB slide fix cannot look complete. */
++__attribute__((used, section("__TEXT,__hao_slide")))
++static const char hao_image_16k_slide_marker[] = "hao-image-16k-slide";
++
++/* Reserve [base, base+size) for a PIE image with a slide that is a
++ * multiple of the arm64 page size, as dyld's is. Guest code relies on
++ * it: V8's ThreadIsolation protect CHECKs that its trusted-data page
++ * (a 16 KiB-aligned global in Electron Framework) is 16 KiB aligned at
++ * run time, and brk-crashes the renderer when hao's 4 KiB host mmap
++ * placed the image at a 4 KiB-only boundary (VS Code 1.151 renderer,
++ * EXC_BREAKPOINT code 5; it rendered only when the slide happened to
++ * be 16 KiB aligned). Over-allocate, keep the aligned span, give the
++ * misaligned head and the tail back. */
++static void *reserve_pie(uint64_t lo, uint64_t size)
++{
++    uint64_t slack = GUEST_PAGE - PAGE;
++    if (size > UINT64_MAX - slack) return MAP_FAILED;
++    char *r = mmap(NULL, size + slack, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (r == MAP_FAILED) return r;
++    uint64_t off = (lo - (uint64_t)(uintptr_t)r) & (GUEST_PAGE - 1);
++    char *base = r + off;
++    if (off) munmap(r, off);
++    if (slack > off) munmap(base + size, slack - off);
++    return base;
++}
++
+ /* Reserve [addr, addr+size) for a non-PIE image without replacing anything
+  * already mapped there (MAP_FIXED would silently clobber hao's own memory). */
+ static void *reserve_fixed(uint64_t addr, uint64_t size)
+@@ -1722,10 +1750,10 @@ static hao_image *load_image(const char *path, int fd, hao_resolver resolve, hao
+     img->identity_ranges = calloc((size_t)nseg, sizeof *img->identity_ranges);
+     if (!img->identity_ranges) ERR("%s: no memory for mapped segment ranges", path);
+     uint64_t room = hao_island_reserve && swift && !map_only ? hao_island_room(fstarts_bound) : 0;
+-    void *region = img->is_pie ? mmap(NULL, img->vmsize + room, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0) : MAP_FAILED;
++    void *region = img->is_pie ? reserve_pie(lo, img->vmsize + room) : MAP_FAILED;
+     if (region == MAP_FAILED && img->is_pie && room) {
+         room = 0;
+-        region = mmap(NULL, img->vmsize, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
++        region = reserve_pie(lo, img->vmsize);
+     }
+     if (!img->is_pie) region = reserve_fixed(lo, img->vmsize);
+     if (region == MAP_FAILED)
+diff --git a/tests/loader/test_macho.c b/tests/loader/test_macho.c
+index ed5425c..1b352ae 100644
+--- a/tests/loader/test_macho.c
++++ b/tests/loader/test_macho.c
+@@ -147,6 +147,9 @@ static void legacy_case(const char *what, const uint8_t *bytes, size_t size, int
+     legacy_calls=0;
+     hao_image *im=hao_load_image(path,legacy_resolve,err,sizeof err);
+     bool ok=want ? !im && strstr(err,want) && !legacy_calls : im && im->n_rebase==expect_rebase && im->n_bind==expect_bind;
++    /* dyld slides by a multiple of the arm64 16 KiB page; guest code
++     * (V8 ThreadIsolation) CHECKs it and brk-crashes otherwise. */
++    if (ok && im && (im->slide & 0x3fff)) ok=false;
+     if (ok && im) {
+         if (variant==5 && im->dep_cxx[0]) ok=false;
+         uint64_t value;memcpy(&value,(const void *)(uintptr_t)(im->base+0x1000),8);
