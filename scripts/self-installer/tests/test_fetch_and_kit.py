@@ -562,6 +562,40 @@ class NarrowretGateTest(unittest.TestCase):
             kit.check_libhao_bare_dlopen(libhao, "test libhao", missing)
             self.assertEqual(missing, [])
 
+    def test_image_slide_gate_and_patch(self):
+        text = (REPO / "patches/hao-runtime-image-16k-slide.patch").read_text()
+        self.assertIn("hao-image-16k-slide", text)
+        self.assertIn("reserve_pie", text)
+        self.assertIn("im->slide & 0x3fff", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            libhao = Path(tmp) / "libhao.dylib"
+            missing = []
+            libhao.write_bytes(b"old libhao hao-bare-dlopen-runpath")
+            kit.check_libhao_image_slide(libhao, "test libhao", missing)
+            self.assertEqual(len(missing), 1)
+            self.assertIn("16 KiB image slide", missing[0])
+            missing = []
+            libhao.write_bytes(b"xx hao-image-16k-slide yy")
+            kit.check_libhao_image_slide(libhao, "test libhao", missing)
+            self.assertEqual(missing, [])
+
+    def test_probe_mask_gate_and_patch(self):
+        text = (REPO / "patches/hao-runtime-probe-mask-query.patch").read_text()
+        self.assertIn("hao-probe-mask-query", text)
+        self.assertIn("__pthread_sigmask", text)
+        self.assertIn("probe_cache_valid", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            libhao = Path(tmp) / "libhao.dylib"
+            missing = []
+            libhao.write_bytes(b"old libhao hao-image-16k-slide")
+            kit.check_libhao_probe_mask(libhao, "test libhao", missing)
+            self.assertEqual(len(missing), 1)
+            self.assertIn("probe mask query", missing[0])
+            missing = []
+            libhao.write_bytes(b"xx hao-probe-mask-query yy")
+            kit.check_libhao_probe_mask(libhao, "test libhao", missing)
+            self.assertEqual(missing, [])
+
     def test_rendering_patch_has_55_entries(self):
         text = (REPO / "patches/hao-runtime-narrowret-rendering.patch").read_text()
         added = [line for line in text.splitlines()

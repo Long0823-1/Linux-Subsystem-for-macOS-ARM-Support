@@ -59,6 +59,15 @@ VLC_ELECTRON_MARKERS = (b"hao-app-launch-args", b"__objc_empty_vtable")
 # Marker the VideoToolbox callback patch adds to libhao (the callback
 # record layout name); without it decoded frames are dropped.
 VIDEOTOOLBOX_MARKER = b"VTDecompressionOutputCallbackRecord"
+# Marker the bare-name dlopen patch adds to libhao; without it OBS
+# cannot load its graphics module from Frameworks.
+BARE_DLOPEN_MARKER = b"hao-bare-dlopen-runpath"
+# Marker the 16 KiB slide patch adds to libhao; without it the VS
+# Code renderer brk-crashes in V8 ThreadIsolation.
+IMAGE_SLIDE_MARKER = b"hao-image-16k-slide"
+# Marker the probe mask query patch adds to libhao; without it Zed
+# spins at hao_probe_read8 when the mask changed past the hooks.
+PROBE_MASK_MARKER = b"hao-probe-mask-query"
 HERE = Path(__file__).resolve().parent
 
 
@@ -202,6 +211,30 @@ def main(argv=None):
               "(VTDecompressionOutputCallbackRecord marker absent); "
               "rebuild hao-runtime with "
               "patches/hao-runtime-videotoolbox-callback.patch",
+              file=sys.stderr)
+        return 1
+
+    if BARE_DLOPEN_MARKER not in (build / "libhao.dylib").read_bytes():
+        print("libhao.dylib lacks the bare-name dlopen runpath fix "
+              "(hao-bare-dlopen-runpath marker absent); rebuild "
+              "hao-runtime with "
+              "patches/hao-runtime-bare-dlopen-runpath.patch",
+              file=sys.stderr)
+        return 1
+
+    if IMAGE_SLIDE_MARKER not in (build / "libhao.dylib").read_bytes():
+        print("libhao.dylib lacks the 16 KiB image slide fix "
+              "(hao-image-16k-slide marker absent); rebuild "
+              "hao-runtime with "
+              "patches/hao-runtime-image-16k-slide.patch",
+              file=sys.stderr)
+        return 1
+
+    if PROBE_MASK_MARKER not in (build / "libhao.dylib").read_bytes():
+        print("libhao.dylib lacks the probe mask query fix "
+              "(hao-probe-mask-query marker absent); rebuild "
+              "hao-runtime with "
+              "patches/hao-runtime-probe-mask-query.patch",
               file=sys.stderr)
         return 1
 
