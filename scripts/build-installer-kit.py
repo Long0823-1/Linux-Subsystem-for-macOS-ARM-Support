@@ -227,6 +227,25 @@ def check_libhao_videotoolbox(path, label, missing):
             "regenerate the payload + toolchain libhao)")
 
 
+# Bare-name dlopen fix (patches/hao-runtime-bare-dlopen-runpath.patch):
+# guest code dlopening a bare library name (OBS's graphics module
+# libobs-opengl.dylib) must resolve through the guest caller's
+# runpaths, or native dyld refuses the ARM file in the app's
+# Frameworks and OBS fails video initialization. The verbose
+# message string is the marker.
+BARE_DLOPEN_MARKER = b"hao-bare-dlopen-runpath"
+
+
+def check_libhao_bare_dlopen(path, label, missing):
+    if BARE_DLOPEN_MARKER not in path.read_bytes():
+        missing.append(
+            f"{label} bare-name dlopen runpath fix "
+            "(hao-bare-dlopen-runpath marker absent; rebuild "
+            "hao-runtime with "
+            "patches/hao-runtime-bare-dlopen-runpath.patch and "
+            "regenerate the payload + toolchain libhao)")
+
+
 def check_libhao_vlc_electron(path, label, missing):
     blob = path.read_bytes()
     for marker in VLC_ELECTRON_MARKERS:
@@ -596,6 +615,7 @@ def main(argv=None):
             check_libhao_export_trie(libhao, "hao_runtime libhao", missing)
             check_libhao_vlc_electron(libhao, "hao_runtime libhao", missing)
             check_libhao_videotoolbox(libhao, "hao_runtime libhao", missing)
+            check_libhao_bare_dlopen(libhao, "hao_runtime libhao", missing)
     # The artifacts copy alone is not enough: in --recovery-only mode
     # artifacts carries only prelinked/, so an absent artifacts libhao
     # used to let the narrowret gate pass silently. The hao-kit check
@@ -695,6 +715,7 @@ def main(argv=None):
             check_libhao_export_trie(libhao, f"hao-kit {rel}", missing)
             check_libhao_vlc_electron(libhao, f"hao-kit {rel}", missing)
             check_libhao_videotoolbox(libhao, f"hao-kit {rel}", missing)
+            check_libhao_bare_dlopen(libhao, f"hao-kit {rel}", missing)
         # Codeid carrier gate: the Security.framework requirement
         # bridge lives in the codeid_carrier artifact injected into
         # the OS cryptex dyld cache at assembly time, NOT in the hao
@@ -870,6 +891,8 @@ def main(argv=None):
                 check_libhao_vlc_electron(tc_libhao,
                                           "arm64-toolchain libhao", missing)
                 check_libhao_videotoolbox(tc_libhao,
+                                           "arm64-toolchain libhao", missing)
+                check_libhao_bare_dlopen(tc_libhao,
                                            "arm64-toolchain libhao", missing)
             tc_codeid = tc / "build" / "libhao_codeid.a"
             if tc_codeid.is_file():

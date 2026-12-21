@@ -1,0 +1,75 @@
+Bare-name guest dlopen resolves through the caller's runpaths.
+
+Measured on GoldenGate run 38 (2026-12-21): OBS 33.0.3 auto-embeds
+and reaches the permissions dialog, then fails with "Failed to
+initialize video: Graphics module not found". Its log shows
+os_dlopen(libobs-opengl.dylib) reaching native dyld, which finds
+/Applications/OBS.app/Contents/Frameworks/libobs-opengl.dylib via
+the caller's runpath (@executable_path/../Frameworks) but refuses
+it: arm64, need x86_64. Setting the OBS Renderer config to an
+absolute path does not help; OBS only accepts its known bare
+module names.
+
+Root cause: native_bundle_open2 only resolved a bare library name
+(no slash) for selected ARM apps (hao_app_domain_root, the
+--arm-app route). Embedded apps have no app domain, so a bare name
+fell through guest_app_library (realpath of a bare name misses)
+to native dlopen, and the post-failure retry requires an absolute
+path.
+
+Fix: for a guest caller dlopening a bare name, resolve
+@rpath/<name> candidates against the guest caller (its runpaths,
+its loaders', the main executable's; same candidate policy as
+dependency loading) and open the result as a guest app library
+when it is one. Anything else (system leaves, native libraries,
+missing names) falls through to native dlopen unchanged, so
+system bare-name dlopens keep working. The verbose message
+carries the hao-bare-dlopen-runpath marker the kit gate checks.
+
+Verified with a synthetic arm64 app (main with
+@executable_path/../Frameworks runpath dlopening "libbare.dylib"):
+old libhao fails in native dyld, new libhao loads it, dlsym and
+call succeed, a missing bare name still returns NULL and a system
+leaf (libz.1.dylib) still opens natively. test_macho 173/0,
+test_bridge PASS.
+
+Apply on top of hao-runtime HEAD + sdk26/narrowret-iconservices/
+narrowret-rendering/avx512-resume/app-identities/export-trie-empty-edge/
+vlc-electron-homebrew/videotoolbox-callback patches, then rebuild
+libhao and regenerate kit/toolchain.
+Built 2026-12-21 in the Tahoe guest (d25585f + stack above + this):
+libhao sha256 037e8cff92c489b8d793c4f9a405a0f3a72eb02b3119d2df6d55a80db33a3893,
+all other build products hash-identical to the previous build.
+
+diff --git a/src/runtime.c b/src/runtime.c
+--- a/src/runtime.c
++++ b/src/runtime.c
+@@ -5919,6 +5919,28 @@ static void *native_bundle_open2(const char *path, int flags, const void *ra, ch
+         if (!why[0]) snprintf(why, n, "selected ARM process requires a validated guest disk image");
+         return NULL;
+     }
++    if (caller && path && !strchr(path, '/')) {
++        /* A bare library name guest code dlopens (OBS's graphics module
++         * "libobs-opengl.dylib"): dyld searches the caller's runpaths,
++         * which for an embedded app names its own Frameworks, but the
++         * file there is ARM and native dlopen refuses it. Resolve the
++         * same runpath candidates against the guest caller and open a
++         * guest app library found there; anything else (system leaves,
++         * native libraries) falls through to native dlopen unchanged. */
++        char candidate[PATH_MAX];
++        struct first_file first = {candidate, sizeof candidate, false};
++        const char *refused = NULL;
++        if (snprintf(resolved, sizeof resolved, "@rpath/%s", path) < (int)sizeof resolved) {
++            lock_loads();
++            for_each_candidate(caller, resolved, first_file, &first, &refused);
++            unlock_loads();
++        }
++        if (first.found && guest_app_library(candidate)) {
++            if (hao_verbose) fprintf(stderr, "hao: guest dlopen %s (hao-bare-dlopen-runpath %s)\n", path, candidate);
++            return bundle_open(candidate, flags, true, true, false, caller, why, n);
++        }
++        return NULL;
++    }
+     if (!app_request || !guest_app_library(path)) return NULL;
+     if (hao_verbose) fprintf(stderr, "hao: guest dlopen %s (app library)\n", path);
+     return bundle_open(path, flags, true, true, false, caller, why, n);
