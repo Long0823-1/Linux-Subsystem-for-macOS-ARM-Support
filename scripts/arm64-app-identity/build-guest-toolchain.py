@@ -72,6 +72,10 @@ PROBE_MASK_MARKER = b"hao-probe-mask-query"
 # table name); without it OBS preview blits read a garbage filter
 # and log GL_INVALID_ENUM every frame.
 GL_STACKARGS_MARKER = b"_glBlitFramebuffer"
+# Marker the generated-code patch adds to libhao; without it a guest
+# JIT's arm64 output (wasmtime in Zed's WASM extensions) reaches the
+# native bridge and hao_bridge_refused aborts the process.
+GENERATED_CODE_MARKER = b"hao-generated-code-interp"
 HERE = Path(__file__).resolve().parent
 
 
@@ -247,6 +251,14 @@ def main(argv=None):
               "(_glBlitFramebuffer marker absent); rebuild "
               "hao-runtime with "
               "patches/hao-runtime-gl-stackargs.patch",
+              file=sys.stderr)
+        return 1
+
+    if GENERATED_CODE_MARKER not in (build / "libhao.dylib").read_bytes():
+        print("libhao.dylib lacks generated-code interpretation "
+              "(hao-generated-code-interp marker absent); rebuild "
+              "hao-runtime with "
+              "patches/hao-runtime-generated-code-interp.patch",
               file=sys.stderr)
         return 1
 

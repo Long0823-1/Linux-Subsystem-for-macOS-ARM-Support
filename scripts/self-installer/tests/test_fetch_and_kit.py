@@ -614,6 +614,23 @@ class NarrowretGateTest(unittest.TestCase):
             kit.check_libhao_gl_stackargs(libhao, "test libhao", missing)
             self.assertEqual(missing, [])
 
+    def test_generated_code_gate_and_patch(self):
+        text = (REPO / "patches/hao-runtime-generated-code-interp.patch").read_text()
+        self.assertIn("hao-generated-code-interp", text)
+        self.assertIn("hao_guest_exec_range", text)
+        self.assertIn("generated code exec PASS", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            libhao = Path(tmp) / "libhao.dylib"
+            missing = []
+            libhao.write_bytes(b"old libhao _glBlitFramebuffer")
+            kit.check_libhao_generated_code(libhao, "test libhao", missing)
+            self.assertEqual(len(missing), 1)
+            self.assertIn("generated-code interpretation", missing[0])
+            missing = []
+            libhao.write_bytes(b"xx hao-generated-code-interp yy")
+            kit.check_libhao_generated_code(libhao, "test libhao", missing)
+            self.assertEqual(missing, [])
+
     def test_rendering_patch_has_55_entries(self):
         text = (REPO / "patches/hao-runtime-narrowret-rendering.patch").read_text()
         added = [line for line in text.splitlines()
