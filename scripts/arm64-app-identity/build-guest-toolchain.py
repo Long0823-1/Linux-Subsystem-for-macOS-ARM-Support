@@ -52,6 +52,10 @@ REGISTRY_MARKERS = (b"/Library/Application Support/LSM",
 # Marker the export-trie empty-edge patch adds to libhao; without it
 # strict-prefix exports never resolve (VLC unresolved imports).
 EXPORT_TRIE_MARKER = b"hao-export-trie-empty-edge"
+# Markers the VLC/Electron/Homebrew patch adds to libhao (legacy bind
+# EOF for Sparkle, absolute-0 __objc_empty_vtable, hao stub argv
+# injection from hao-app-launch-args).
+VLC_ELECTRON_MARKERS = (b"hao-app-launch-args", b"__objc_empty_vtable")
 HERE = Path(__file__).resolve().parent
 
 
@@ -178,6 +182,15 @@ def main(argv=None):
               "(hao-export-trie-empty-edge marker absent); rebuild "
               "hao-runtime with "
               "patches/hao-runtime-export-trie-empty-edge.patch",
+              file=sys.stderr)
+        return 1
+
+    absent = [m.decode() for m in VLC_ELECTRON_MARKERS
+              if m not in (build / "libhao.dylib").read_bytes()]
+    if absent:
+        print(f"libhao.dylib lacks the VLC/Electron/Homebrew fix "
+              f"({absent}); rebuild hao-runtime with "
+              "patches/hao-runtime-vlc-electron-homebrew.patch",
               file=sys.stderr)
         return 1
 

@@ -511,6 +511,23 @@ class NarrowretGateTest(unittest.TestCase):
             kit.check_libhao_export_trie(libhao, "test libhao", missing)
             self.assertEqual(missing, [])
 
+    def test_vlc_electron_gate_and_patch(self):
+        text = (REPO / "patches/hao-runtime-vlc-electron-homebrew.patch").read_text()
+        self.assertIn("hao-app-launch-args", text)
+        self.assertIn("__objc_empty_vtable", text)
+        self.assertIn("0x12340300", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            libhao = Path(tmp) / "libhao.dylib"
+            missing = []
+            libhao.write_bytes(b"old libhao hao-export-trie-empty-edge")
+            kit.check_libhao_vlc_electron(libhao, "test libhao", missing)
+            self.assertEqual(len(missing), 2)
+            self.assertTrue(all("VLC/Electron" in m for m in missing))
+            missing = []
+            libhao.write_bytes(b"hao-app-launch-args __objc_empty_vtable")
+            kit.check_libhao_vlc_electron(libhao, "test libhao", missing)
+            self.assertEqual(missing, [])
+
     def test_rendering_patch_has_55_entries(self):
         text = (REPO / "patches/hao-runtime-narrowret-rendering.patch").read_text()
         added = [line for line in text.splitlines()
