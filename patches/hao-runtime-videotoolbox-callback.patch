@@ -1,0 +1,95 @@
+VideoToolbox decompression callback signature thunk.
+
+Measured on GoldenGate run 38 (2026-12-21): VLC GUI playlist renders
+and playback position advances, avcodec video renders, but
+VideoToolbox decode is black; sout transcode with the videotoolbox
+codec produces zero frames. HAO_VERBOSE=2 shows the output callback
+does fire (600 callbacks from vtDecompressionDuctEmitDecodedFrame for
+the 20 s 30 fps test file), so decode and delivery work.
+
+Root cause: VTDecompressionSessionCreate takes the callback inside a
+VTDecompressionOutputCallbackRecord struct (argument 4), which
+src/callbacks.c did not list, so the field kept the guest address and
+native VideoToolbox reached the guest through the plain register
+bridge. That bridge is exact for the first five arguments but not for
+the callback's last two: CMTime is 24 bytes, riding the x86_64 stack
+and by-reference on arm64. The guest therefore read a garbage
+presentation timestamp and dropped every decoded frame. Native
+avconvert decode of the same file is fine (YAVG 126), and VLC
+--videotoolbox-cvpx-chroma=BGRA/420f and --vout=macosx are equally
+black, which rules out pixel format and the vout path.
+
+Fix: list VTDecompressionSessionCreate in callbacks.c with a typed
+layout for the record; patch_struct installs a signature thunk
+(hao_guest_entry_for_sig, "v^v^viI^v{?=qiIq}{?=qiIq}") for layouts
+that declare one, so SysV stack CMTimes are re-laid-out as arm64
+by-reference aggregates. The layout name string
+VTDecompressionOutputCallbackRecord is the libhao marker the kit and
+toolchain gates check.
+
+Apply on top of hao-runtime HEAD + sdk26/narrowret-iconservices/
+narrowret-rendering/avx512-resume/app-identities/export-trie-empty-edge/
+vlc-electron-homebrew patches, then rebuild libhao and regenerate
+kit/toolchain.
+
+diff --git a/src/callbacks.c b/src/callbacks.c
+index 8a2afaf..3f2f89d 100644
+--- a/src/callbacks.c
++++ b/src/callbacks.c
+@@ -59,6 +59,10 @@ typedef struct cb_layout {
+      * the bytes they span. Called with the structure's first 8 bytes known
+      * to be readable guest memory. */
+     uint32_t (*select)(const uint8_t *s, uint32_t *size);
++    /* The slots' callback signature, when the plain register bridge is not
++     * exact for it (aggregate arguments): patch in a signature thunk
++     * instead of the plain thunk. NULL: the plain thunk. */
++    const char *sig;
+ } cb_layout;
+ 
+ /* CFRunLoopSourceContext: version 0 {version, info, retain, release,
+@@ -72,7 +76,7 @@ static uint32_t sel_rlsource(const uint8_t *s, uint32_t *size)
+     return 0;
+ }
+ 
+-#define FIXED(nm, sz, vo, v4, w, sl) {nm, sz, vo, v4, w, sl, NULL}
++#define FIXED(nm, sz, vo, v4, w, sl) {nm, sz, vo, v4, w, sl, NULL, NULL}
+ static const cb_layout
+     /* Security/cssmtype.h: four function pointers followed by AllocRef. */
+     L_CSSMMEM    = FIXED("CSSM_API_MEMORY_FUNCS", 40, -1, 0, 0, 0xF),
+@@ -95,7 +99,17 @@ static const cb_layout
+     L_ZSTREAM    = FIXED("z_stream", 88, -1, 0, 0, 0x300),                     /* zalloc +64, zfree +72 */
+     L_BZSTREAM   = FIXED("bz_stream", 80, -1, 0, 0, 0x180),                    /* bzalloc +56, bzfree +64 */
+     L_LZMAALLOC  = FIXED("lzma_allocator", 24, -1, 0, 0, 0x3),
+-    L_RLSOURCE   = {"CFRunLoopSourceContext", 0, -1, 0, 0, 0, sel_rlsource};
++    L_RLSOURCE   = {"CFRunLoopSourceContext", 0, -1, 0, 0, 0, sel_rlsource, NULL},
++    /* VideoToolbox/VTDecompressionSession.h: {decompressionOutputCallback,
++     * decompressionOutputRefCon}. The callback is
++     * void(void *, void *, OSStatus, VTDecodeInfoFlags, CVImageBufferRef,
++     * CMTime, CMTime): the two 24-byte CMTimes ride the x86_64 stack and
++     * are by-reference on arm64, so the plain bridge hands the guest a
++     * garbage presentation timestamp and every decoded frame is dropped
++     * (VLC VideoToolbox playback black, sout zero frames, while the
++     * callback itself fires). hao-videotoolbox-callback */
++    L_VTDECOMP   = {"VTDecompressionOutputCallbackRecord", 16, -1, 0, 0, 0x1, NULL,
++                    "v^v^viI^v{?=qiIq}{?=qiIq}"};
+ 
+ /* One callback-structure argument of an API. */
+ typedef struct {
+@@ -178,6 +192,8 @@ static const cb_api apis[] = {
+     {"_NSCreateMapTable", {ARG(0, L_NSMAPKEY), ARG(1, L_NSMAPVAL)}, true},
+     {"_NSCreateMapTableWithZone", {ARG(0, L_NSMAPKEY), ARG(1, L_NSMAPVAL)}, true},
+     {"_NSCreateHashTable", {ARG(0, L_NSHASH)}, true},
++    /* VideoToolbox: outputCallback is argument 4 */
++    {"_VTDecompressionSessionCreate", {ARG(4, L_VTDECOMP)}},
+     /* compression streams (the allocator fields are read on every allocation) */
+     {"_inflateInit_", {ARG(0, L_ZSTREAM)}},
+     {"_inflateInit2_", {ARG(0, L_ZSTREAM)}},
+@@ -297,7 +313,7 @@ static void patch_struct(hao_thread *t, const cb_arg *ca)
+         uint64_t g = __atomic_load_n(&s[k], __ATOMIC_RELAXED);
+         HAO_LOG(2, "%s+%d = %#llx%s\n", l->name, 8 * k, (unsigned long long)g, hao_is_guest_function(g) ? " (guest)" : "");
+         if (!hao_is_guest_function(g)) continue;
+-        uint64_t e = hao_thunk_for(g);
++        uint64_t e = l->sig ? hao_guest_entry_for_sig(g, l->sig) : hao_thunk_for(g);
+         if (e != g && __atomic_compare_exchange_n(&s[k], &g, e, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+             __atomic_fetch_add(&st_patched, 1, __ATOMIC_RELAXED);
+     }

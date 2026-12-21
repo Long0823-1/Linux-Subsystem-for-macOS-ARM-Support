@@ -209,6 +209,23 @@ def check_libhao_export_trie(path, label, missing):
 # Electron launches, so it must not look complete.
 VLC_ELECTRON_MARKERS = (b"hao-app-launch-args", b"__objc_empty_vtable")
 
+# VideoToolbox callback fix (patches/hao-runtime-videotoolbox-
+# callback.patch): VTDecompressionSessionCreate's callback record must
+# get a signature thunk, or the CMTime arguments are marshalled by the
+# plain register bridge and every decoded frame is dropped (VLC
+# VideoToolbox playback black). The layout name is the marker.
+VIDEOTOOLBOX_MARKER = b"VTDecompressionOutputCallbackRecord"
+
+
+def check_libhao_videotoolbox(path, label, missing):
+    if VIDEOTOOLBOX_MARKER not in path.read_bytes():
+        missing.append(
+            f"{label} VideoToolbox callback fix "
+            "(VTDecompressionOutputCallbackRecord marker absent; rebuild "
+            "hao-runtime with "
+            "patches/hao-runtime-videotoolbox-callback.patch and "
+            "regenerate the payload + toolchain libhao)")
+
 
 def check_libhao_vlc_electron(path, label, missing):
     blob = path.read_bytes()
@@ -578,6 +595,7 @@ def main(argv=None):
             check_libhao_narrowret(libhao, "hao_runtime libhao", missing)
             check_libhao_export_trie(libhao, "hao_runtime libhao", missing)
             check_libhao_vlc_electron(libhao, "hao_runtime libhao", missing)
+            check_libhao_videotoolbox(libhao, "hao_runtime libhao", missing)
     # The artifacts copy alone is not enough: in --recovery-only mode
     # artifacts carries only prelinked/, so an absent artifacts libhao
     # used to let the narrowret gate pass silently. The hao-kit check
@@ -676,6 +694,7 @@ def main(argv=None):
             check_libhao_app_identity(libhao, f"hao-kit {rel}", missing)
             check_libhao_export_trie(libhao, f"hao-kit {rel}", missing)
             check_libhao_vlc_electron(libhao, f"hao-kit {rel}", missing)
+            check_libhao_videotoolbox(libhao, f"hao-kit {rel}", missing)
         # Codeid carrier gate: the Security.framework requirement
         # bridge lives in the codeid_carrier artifact injected into
         # the OS cryptex dyld cache at assembly time, NOT in the hao
@@ -850,6 +869,8 @@ def main(argv=None):
                                          "arm64-toolchain libhao", missing)
                 check_libhao_vlc_electron(tc_libhao,
                                           "arm64-toolchain libhao", missing)
+                check_libhao_videotoolbox(tc_libhao,
+                                           "arm64-toolchain libhao", missing)
             tc_codeid = tc / "build" / "libhao_codeid.a"
             if tc_codeid.is_file():
                 check_libhao_app_identity(tc_codeid,
