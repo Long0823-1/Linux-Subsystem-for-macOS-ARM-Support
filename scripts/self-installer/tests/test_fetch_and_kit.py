@@ -545,6 +545,23 @@ class NarrowretGateTest(unittest.TestCase):
             kit.check_libhao_videotoolbox(libhao, "test libhao", missing)
             self.assertEqual(missing, [])
 
+    def test_bare_dlopen_gate_and_patch(self):
+        text = (REPO / "patches/hao-runtime-bare-dlopen-runpath.patch").read_text()
+        self.assertIn("hao-bare-dlopen-runpath", text)
+        self.assertIn("libobs-opengl.dylib", text)
+        self.assertIn("for_each_candidate(caller, resolved", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            libhao = Path(tmp) / "libhao.dylib"
+            missing = []
+            libhao.write_bytes(b"old libhao VTDecompressionOutputCallbackRecord")
+            kit.check_libhao_bare_dlopen(libhao, "test libhao", missing)
+            self.assertEqual(len(missing), 1)
+            self.assertIn("bare-name dlopen", missing[0])
+            missing = []
+            libhao.write_bytes(b"xx hao-bare-dlopen-runpath yy")
+            kit.check_libhao_bare_dlopen(libhao, "test libhao", missing)
+            self.assertEqual(missing, [])
+
     def test_rendering_patch_has_55_entries(self):
         text = (REPO / "patches/hao-runtime-narrowret-rendering.patch").read_text()
         added = [line for line in text.splitlines()
