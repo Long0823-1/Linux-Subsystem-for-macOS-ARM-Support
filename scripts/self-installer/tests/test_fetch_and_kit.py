@@ -528,6 +528,23 @@ class NarrowretGateTest(unittest.TestCase):
             kit.check_libhao_vlc_electron(libhao, "test libhao", missing)
             self.assertEqual(missing, [])
 
+    def test_videotoolbox_gate_and_patch(self):
+        text = (REPO / "patches/hao-runtime-videotoolbox-callback.patch").read_text()
+        self.assertIn("VTDecompressionOutputCallbackRecord", text)
+        self.assertIn("_VTDecompressionSessionCreate", text)
+        self.assertIn("v^v^viI^v{?=qiIq}{?=qiIq}", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            libhao = Path(tmp) / "libhao.dylib"
+            missing = []
+            libhao.write_bytes(b"old libhao hao-app-launch-args")
+            kit.check_libhao_videotoolbox(libhao, "test libhao", missing)
+            self.assertEqual(len(missing), 1)
+            self.assertIn("VideoToolbox", missing[0])
+            missing = []
+            libhao.write_bytes(b"xx VTDecompressionOutputCallbackRecord yy")
+            kit.check_libhao_videotoolbox(libhao, "test libhao", missing)
+            self.assertEqual(missing, [])
+
     def test_rendering_patch_has_55_entries(self):
         text = (REPO / "patches/hao-runtime-narrowret-rendering.patch").read_text()
         added = [line for line in text.splitlines()

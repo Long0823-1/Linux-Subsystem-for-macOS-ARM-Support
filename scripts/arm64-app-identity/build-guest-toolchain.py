@@ -56,6 +56,9 @@ EXPORT_TRIE_MARKER = b"hao-export-trie-empty-edge"
 # EOF for Sparkle, absolute-0 __objc_empty_vtable, hao stub argv
 # injection from hao-app-launch-args).
 VLC_ELECTRON_MARKERS = (b"hao-app-launch-args", b"__objc_empty_vtable")
+# Marker the VideoToolbox callback patch adds to libhao (the callback
+# record layout name); without it decoded frames are dropped.
+VIDEOTOOLBOX_MARKER = b"VTDecompressionOutputCallbackRecord"
 HERE = Path(__file__).resolve().parent
 
 
@@ -191,6 +194,14 @@ def main(argv=None):
         print(f"libhao.dylib lacks the VLC/Electron/Homebrew fix "
               f"({absent}); rebuild hao-runtime with "
               "patches/hao-runtime-vlc-electron-homebrew.patch",
+              file=sys.stderr)
+        return 1
+
+    if VIDEOTOOLBOX_MARKER not in (build / "libhao.dylib").read_bytes():
+        print("libhao.dylib lacks the VideoToolbox callback fix "
+              "(VTDecompressionOutputCallbackRecord marker absent); "
+              "rebuild hao-runtime with "
+              "patches/hao-runtime-videotoolbox-callback.patch",
               file=sys.stderr)
         return 1
 
