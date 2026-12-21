@@ -279,6 +279,25 @@ def check_libhao_probe_mask(path, label, missing):
             "regenerate the payload + toolchain libhao)")
 
 
+# OpenGL stackargs fix (patches/hao-runtime-gl-stackargs.patch):
+# glBlitFramebuffer and glCopyImageSubData(NV) pack narrow stack
+# arguments at natural size on Apple arm64; without stackargs table
+# entries the bridge copies the guest stack verbatim and native
+# OpenGL reads the filter from the wrong SysV slot (OBS preview
+# GL_INVALID_ENUM every frame). The table name is the marker.
+GL_STACKARGS_MARKER = b"_glBlitFramebuffer"
+
+
+def check_libhao_gl_stackargs(path, label, missing):
+    if GL_STACKARGS_MARKER not in path.read_bytes():
+        missing.append(
+            f"{label} OpenGL stackargs fix "
+            "(_glBlitFramebuffer marker absent; rebuild "
+            "hao-runtime with "
+            "patches/hao-runtime-gl-stackargs.patch and "
+            "regenerate the payload + toolchain libhao)")
+
+
 def check_libhao_vlc_electron(path, label, missing):
     blob = path.read_bytes()
     for marker in VLC_ELECTRON_MARKERS:
@@ -651,6 +670,7 @@ def main(argv=None):
             check_libhao_bare_dlopen(libhao, "hao_runtime libhao", missing)
             check_libhao_image_slide(libhao, "hao_runtime libhao", missing)
             check_libhao_probe_mask(libhao, "hao_runtime libhao", missing)
+            check_libhao_gl_stackargs(libhao, "hao_runtime libhao", missing)
     # The artifacts copy alone is not enough: in --recovery-only mode
     # artifacts carries only prelinked/, so an absent artifacts libhao
     # used to let the narrowret gate pass silently. The hao-kit check
@@ -753,6 +773,7 @@ def main(argv=None):
             check_libhao_bare_dlopen(libhao, f"hao-kit {rel}", missing)
             check_libhao_image_slide(libhao, f"hao-kit {rel}", missing)
             check_libhao_probe_mask(libhao, f"hao-kit {rel}", missing)
+            check_libhao_gl_stackargs(libhao, f"hao-kit {rel}", missing)
         # Codeid carrier gate: the Security.framework requirement
         # bridge lives in the codeid_carrier artifact injected into
         # the OS cryptex dyld cache at assembly time, NOT in the hao
@@ -935,6 +956,8 @@ def main(argv=None):
                                          "arm64-toolchain libhao", missing)
                 check_libhao_probe_mask(tc_libhao,
                                         "arm64-toolchain libhao", missing)
+                check_libhao_gl_stackargs(tc_libhao,
+                                          "arm64-toolchain libhao", missing)
             tc_codeid = tc / "build" / "libhao_codeid.a"
             if tc_codeid.is_file():
                 check_libhao_app_identity(tc_codeid,

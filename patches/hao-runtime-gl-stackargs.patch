@@ -1,0 +1,52 @@
+OpenGL stack-argument packing for glBlitFramebuffer and friends.
+
+Measured on GoldenGate run 39 (2026-12-21): OBS 33.0.3 reaches its
+main window (OpenGL 4.1 Metal on the RX 570, 30/30 FPS) but the
+preview present logs "glBlitFramebuffer failed, glGetError returned
+GL_INVALID_ENUM(0x500)" every frame. A synthetic arm64 GL program
+(CGL core context, two 64x64 FBOs, red source) run through hao in
+the same guest reproduces it exactly: err=0x500 and the destination
+stays black, for both a dlsym'd pointer (the GLAD route OBS uses)
+and a direct import call. The same program built x86_64 and run
+natively blits correctly (err=0, red pixel).
+
+Root cause: glBlitFramebuffer takes ten integer arguments. Apple
+arm64 packs the two stack arguments (mask, filter) at their natural
+4-byte size (OBS's device_present stores 0x4000 GL_COLOR_BUFFER_BIT
+and 0x2600 GL_NEAREST in one 8-byte stack store), while x86_64 SysV
+puts each in its own 8-byte slot, so the native function reads
+filter from offset 8 -- garbage -- and returns GL_INVALID_ENUM.
+hao's stackargs table (src/stackargs_gen.inc, generated from macOS
+imports) has no _glBlitFramebuffer entry because no system binary
+imports it; OBS loads it through GLAD/dlsym. The bridge therefore
+used the UNKNOWN register plan, which copies the guest stack
+verbatim and cannot repack.
+
+Fix: add the OpenGL functions in OBS's GLAD set whose narrow stack
+arguments do not line up with SysV slots, sorted, so the bridge
+builds a typed (kind 'A') plan by address label and abi.c repacks:
+_glBlitFramebuffer (viiiiiiiiII) and _glCopyImageSubData /
+_glCopyImageSubDataNV (vIIiiiiIIiiiiiii, fifteen integer arguments,
+used by OBS's gl_copy_texture when ARB_copy_image is present; not
+exported by this guest's OpenGL, so that entry is preventive).
+The _glBlitFramebuffer string in libhao is the marker the kit and
+toolchain gates check.
+
+Apply on top of hao-runtime HEAD + sdk26/narrowret-iconservices/
+narrowret-rendering/avx512-resume/app-identities/export-trie-empty-edge/
+vlc-electron-homebrew/videotoolbox-callback/bare-dlopen-runpath/
+image-16k-slide/probe-mask-query patches, then rebuild libhao and
+regenerate kit/toolchain.
+
+diff --git a/src/stackargs_gen.inc b/src/stackargs_gen.inc
+--- a/src/stackargs_gen.inc
++++ b/src/stackargs_gen.inc
+@@ -18,5 +18,8 @@
+     {"_SecKeychainFindInternetPassword", "i^vI^vI^vI^vI^vSII^v^v^v"},
+     {"_audit_write_failure", "is^viIIIIIii^v"},
++    {"_glBlitFramebuffer", "viiiiiiiiII"},
++    {"_glCopyImageSubData", "vIIiiiiIIiiiiiii"},
++    {"_glCopyImageSubDataNV", "vIIiiiiIIiiiiiii"},
+     {"_gluLookAt", "vddddddddd"},
+     {"_mach_vm_map", "iI^vQQiIQiiiI"},
+     {"_vm_map", "iI^vQQiIQiiiI"},
