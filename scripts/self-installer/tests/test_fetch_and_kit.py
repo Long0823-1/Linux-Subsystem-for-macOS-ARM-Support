@@ -596,6 +596,24 @@ class NarrowretGateTest(unittest.TestCase):
             kit.check_libhao_probe_mask(libhao, "test libhao", missing)
             self.assertEqual(missing, [])
 
+    def test_gl_stackargs_gate_and_patch(self):
+        text = (REPO / "patches/hao-runtime-gl-stackargs.patch").read_text()
+        self.assertIn("_glBlitFramebuffer", text)
+        self.assertIn("viiiiiiiiII", text)
+        self.assertIn("_glCopyImageSubData", text)
+        self.assertIn("vIIiiiiIIiiiiiii", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            libhao = Path(tmp) / "libhao.dylib"
+            missing = []
+            libhao.write_bytes(b"old libhao hao-probe-mask-query")
+            kit.check_libhao_gl_stackargs(libhao, "test libhao", missing)
+            self.assertEqual(len(missing), 1)
+            self.assertIn("OpenGL stackargs", missing[0])
+            missing = []
+            libhao.write_bytes(b"xx _glBlitFramebuffer yy")
+            kit.check_libhao_gl_stackargs(libhao, "test libhao", missing)
+            self.assertEqual(missing, [])
+
     def test_rendering_patch_has_55_entries(self):
         text = (REPO / "patches/hao-runtime-narrowret-rendering.patch").read_text()
         added = [line for line in text.splitlines()

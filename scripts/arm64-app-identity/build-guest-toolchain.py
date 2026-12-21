@@ -68,6 +68,10 @@ IMAGE_SLIDE_MARKER = b"hao-image-16k-slide"
 # Marker the probe mask query patch adds to libhao; without it Zed
 # spins at hao_probe_read8 when the mask changed past the hooks.
 PROBE_MASK_MARKER = b"hao-probe-mask-query"
+# Marker the OpenGL stackargs patch adds to libhao (the stackargs
+# table name); without it OBS preview blits read a garbage filter
+# and log GL_INVALID_ENUM every frame.
+GL_STACKARGS_MARKER = b"_glBlitFramebuffer"
 HERE = Path(__file__).resolve().parent
 
 
@@ -235,6 +239,14 @@ def main(argv=None):
               "(hao-probe-mask-query marker absent); rebuild "
               "hao-runtime with "
               "patches/hao-runtime-probe-mask-query.patch",
+              file=sys.stderr)
+        return 1
+
+    if GL_STACKARGS_MARKER not in (build / "libhao.dylib").read_bytes():
+        print("libhao.dylib lacks the OpenGL stackargs fix "
+              "(_glBlitFramebuffer marker absent); rebuild "
+              "hao-runtime with "
+              "patches/hao-runtime-gl-stackargs.patch",
               file=sys.stderr)
         return 1
 
