@@ -315,6 +315,56 @@ class PackTest(unittest.TestCase):
                                         "--esp", str(esp),
                                         "--allow-missing-recovery"]), 2)
 
+    def test_install_to_publishes_canonical_image_and_sidecar(self):
+        # Regression: a kit rebuilt into a work directory left the
+        # canonical <root>/goldengate/installer.img missing, so the
+        # Manager/lsmd preflight failed although a current image
+        # existed elsewhere. --install-to must publish image+sidecar
+        # together and drop a stale installer-fresh.img.
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = make_kit(tmp)
+            esp = self.make_esp(tmp)
+            root = Path(tmp) / "lsm-root"
+            gg = root / "goldengate"
+            gg.mkdir(parents=True)
+            (gg / "installer-fresh.img").write_bytes(b"stale")
+            (gg / "installer-fresh.img.kit.json").write_text("{}")
+            argv = ["--kit", str(kit), "--install-to", str(root),
+                    "--esp", str(esp), "--allow-missing-recovery"]
+            # kit.json without hao_runtime_commit: refuse before
+            # packing, publish nothing (LSM would reject the kit).
+            self.assertEqual(pack.main(argv), 2)
+            self.assertFalse((gg / "installer.img").exists())
+            kit_json = json.loads((kit / "kit.json").read_text())
+            kit_json["hao_runtime_commit"] = "a" * 40
+            kit_json["arm64_toolchain"] = {"hao_runtime_commit": "a" * 40}
+            (kit / "kit.json").write_text(json.dumps(kit_json))
+            self.assertEqual(pack.main(argv), 0)
+            dest = gg / "installer.img"
+            self.assertEqual(dest.read_bytes()[512:520], b"EFI PART")
+            sidecar = json.loads(
+                (gg / "installer.img.kit.json").read_text())
+            self.assertEqual(sidecar["kit_protocol"], 3)
+            self.assertIs(sidecar["account_before_unmount"], True)
+            self.assertEqual(sidecar["image_size"], dest.stat().st_size)
+            self.assertEqual(sidecar["image_mtime"],
+                             int(dest.stat().st_mtime))
+            self.assertEqual(sidecar["hao_runtime_commit"], "a" * 40)
+            self.assertEqual(sidecar["hao_embed_toolchain_commit"],
+                             "a" * 40)
+            for name in ("recovery-install.sh", "gg-run.sh"):
+                key = name.replace("-", "_").replace(".", "_") + "_sha256"
+                self.assertEqual(
+                    sidecar[key],
+                    sha256((REPO / "scripts" / name).read_bytes()))
+            self.assertFalse((gg / "installer-fresh.img").exists())
+            self.assertFalse(
+                (gg / "installer-fresh.img.kit.json").exists())
+            self.assertEqual(list(gg.glob(".installer.img.pack-*")), [])
+            # Republishing over the canonical image needs --force.
+            self.assertEqual(pack.main(argv), 2)
+            self.assertEqual(pack.main(argv + ["--force"]), 0)
+
     def test_sparse_copy_preserves_bytes_and_holes(self):
         import io
         # Zero gap large enough that block allocation accounting
