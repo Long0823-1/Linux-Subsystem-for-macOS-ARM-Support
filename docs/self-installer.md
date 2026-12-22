@@ -179,6 +179,17 @@ rc=3 で停止**する。kit 内の inputs / self-built は staging の入力で
 - 組立 work は所有者/フラグが要るため HFS+/APFS 必須で、像の FAT32 上
   には置けない。VM では別途書き込み可能ディスクを --work に渡す。
 - mkfs.vfat / mtools が無ければ明示して停止（install や sudo はしない）。
+- 正規配置は `--install-to <LSM_ROOT>`（`--out` の代替）:
+  `<LSM_ROOT>/goldengate/` 内の一時ファイルへ pack・検証してから
+  `installer.img` へ atomic rename し、kit sidecar
+  `installer.img.kit.json`（protocol 3、kit.json の
+  hao_runtime_commit、recovery-install.sh / gg-run.sh の hash、
+  rename 後の image size/mtime）を同時に書く。Manager/lsmd の
+  preflight が読むのはこの正規場所なので、作業ディレクトリへ
+  `--out` しただけではフロントからインストールできない
+  （2026-12-22 実障害）。publish 時に残っている旧
+  `installer-fresh.img` とその sidecar は除去され、新しい像を
+  shadow しない。既存 `installer.img` の上書きは `--force` 必須。
 
 ## 検証済み（2026-12-09、ローカル）
 

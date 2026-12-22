@@ -19,13 +19,25 @@ hash and rejoins into --work before the kit hash check. The assembly
 work folder itself must be HFS+/APFS (owners/flags), so in the VM it
 lives on a separate writable disk, never on this image.
 
-  scripts/pack-installer-image.py --kit KIT_DIR --out installer.img \
+  scripts/pack-installer-image.py --kit KIT_DIR \
+      (--out installer.img | --install-to LSM_ROOT) \
       (--esp EFI_DIR | --opencore-zip OC.zip --config config.plist
        [--virtualsmc-zip V.zip] [--hfsplus HfsPlus.efi]) \
       [--reims-set guest/prebuilt] \
       (--basesystem BaseSystem.dmg [--chunklist BaseSystem.chunklist]
        | --allow-missing-recovery) \
       [--split-oversize] [--force]
+
+--install-to LSM_ROOT publishes to the canonical location the LSM
+Manager/lsmd preflight reads, LSM_ROOT/goldengate/installer.img: the
+image is packed to a temporary file in that directory, verified,
+atomically renamed into place, and its kit sidecar
+(installer.img.kit.json, protocol 3) is written in the same step, so
+a kit rebuilt in a work directory can no longer leave the canonical
+image missing or stale. A leftover installer-fresh.img (and its
+sidecar) in that directory is removed at publish time so the old
+image cannot shadow the new one. Publishing over an existing
+installer.img still requires --force.
 
 Missing inputs stop the pack with an explicit list; nothing is guessed
 and no existing image is overwritten without --force. Needs mkfs.vfat
@@ -43,6 +55,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import zipfile
 from pathlib import Path
@@ -271,26 +284,84 @@ def build_esp_tree(args, tmp):
     return tree
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--kit", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--esp", default="", help="dir containing EFI/ (used verbatim)")
-    ap.add_argument("--opencore-zip", default="")
-    ap.add_argument("--config", default="", help="generic config.plist for the ESP")
-    ap.add_argument("--virtualsmc-zip", default="")
-    ap.add_argument("--hfsplus", default="")
-    ap.add_argument("--reims-set", default="", help="reims-vgpu guest/prebuilt dir; injects kext set into ESP")
-    ap.add_argument("--basesystem", default="", help="Tahoe BaseSystem.dmg")
-    ap.add_argument("--chunklist", default="")
-    ap.add_argument("--allow-missing-recovery", action="store_true",
-                    help="pack an empty GGRECOVERY partition (boot test only; no Recovery entry)")
-    ap.add_argument("--split-oversize", action="store_true",
-                    help="split kit files >= 4 GiB for FAT32 (split-manifest.json)")
-    ap.add_argument("--esp-mib", type=int, default=512)
-    ap.add_argument("--force", action="store_true")
-    args = ap.parse_args(argv)
 
+KIT_PROTOCOL = 3
+
+
+def kit_metadata(kit):
+    """(hao_runtime_commit, hao_embed_toolchain_commit) from kit.json.
+
+    build-installer-kit.py records the hao-runtime commit the payload
+    was built from at the top level and the guest toolchain commit
+    under arm64_toolchain. LSM's freshness gate refuses an installer
+    whose sidecar lacks the payload commit, so publish requires it.
+    """
+    try:
+        data = json.loads((Path(kit) / "kit.json").read_text())
+    except (OSError, ValueError):
+        return "", ""
+    hao = data.get("hao_runtime_commit") or ""
+    toolchain = data.get("arm64_toolchain") or {}
+    embed = ""
+    if isinstance(toolchain, dict):
+        embed = toolchain.get("hao_runtime_commit") or ""
+    return hao, embed
+
+
+def publish_installer(packed, install_root, kit):
+    """Atomically publish a packed image to the canonical location
+    <install_root>/goldengate/installer.img with its kit sidecar.
+
+    `packed` must already live in that directory (same filesystem),
+    so the rename is atomic and a failed pack never replaces the
+    image Manager would boot. The sidecar is written after the
+    rename so image_size/image_mtime describe the published file.
+    A leftover installer-fresh.img is removed so it cannot shadow
+    the canonical image in LSM's selection order.
+    """
+    packed = Path(packed)
+    dest_dir = Path(install_root).expanduser() / "goldengate"
+    dest = dest_dir / "installer.img"
+    with open(packed, "rb") as f:
+        head = f.read(520)
+    if packed.stat().st_size == 0 or head[512:520] != b"EFI PART":
+        raise SystemExit(f"packed image {packed} failed GPT verification; "
+                         f"not publishing to {dest}")
+    hao, embed = kit_metadata(kit)
+    os.replace(packed, dest)
+    st = dest.stat()
+    manifest = {
+        "kit_protocol": KIT_PROTOCOL,
+        "account_before_unmount": True,
+        "image_size": st.st_size,
+        "image_mtime": int(st.st_mtime),
+        "built_at": int(time.time()),
+        "hao_runtime_commit": hao,
+        "hao_runtime_upstream": "https://github.com/lythka/hao-runtime",
+    }
+    if embed:
+        manifest["hao_embed_toolchain_commit"] = embed
+    for name in ("recovery-install.sh", "gg-run.sh"):
+        script = REPO / "scripts" / name
+        if script.is_file():
+            key = name.replace("-", "_").replace(".", "_") + "_sha256"
+            manifest[key] = sha256(script)
+    sidecar = Path(str(dest) + ".kit.json")
+    tmp = Path(str(sidecar) + ".tmp")
+    tmp.write_text(json.dumps(manifest, indent=2) + "\n")
+    tmp.replace(sidecar)
+    print(f"published {dest} ({st.st_size} bytes) with kit sidecar "
+          f"{sidecar} (protocol {KIT_PROTOCOL}, hao-runtime {hao[:12]})")
+    for stale in (dest_dir / "installer-fresh.img",
+                  dest_dir / "installer-fresh.img.kit.json"):
+        if stale.exists():
+            stale.unlink()
+            print(f"removed stale {stale} so it cannot shadow "
+                  f"the published installer.img")
+    return dest
+
+
+def pack_image(args, out):
     for tool in ("mkfs.vfat", "mcopy", "mmd", "mdir"):
         if not shutil.which(tool):
             print(f"missing tool {tool} (dosfstools/mtools); not installing anything", file=sys.stderr)
@@ -298,8 +369,9 @@ def main(argv=None):
     kit = Path(args.kit).expanduser()
     if not (kit / "kit.json").is_file():
         print(f"--kit {kit} has no kit.json", file=sys.stderr); return 2
-    out = Path(args.out).expanduser()
-    if out.exists() and out.stat().st_size > 0 and not args.force:
+    out = Path(out).expanduser()
+    if out.exists() and out.stat().st_size > 0 and not args.force \
+            and not args.install_to:
         print(f"refusing to overwrite {out} (use --force)", file=sys.stderr); return 2
     if not args.basesystem and not args.allow_missing_recovery:
         print("missing --basesystem BaseSystem.dmg (or --allow-missing-recovery for a boot test)",
@@ -419,6 +491,64 @@ def main(argv=None):
             listing = run(["mdir", "-i", f"{out}@@{first * SECTOR}", "::"]).splitlines()
             print(f"  {name}: {size // 1024**2} MiB at LBA {first}; {listing[0].strip() if listing else ''}")
     return 0
+
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--kit", required=True)
+    dest = ap.add_mutually_exclusive_group(required=True)
+    dest.add_argument("--out", default="",
+                      help="pack to this image path (no sidecar written)")
+    dest.add_argument("--install-to", default="", metavar="LSM_ROOT",
+                      help="publish to LSM_ROOT/goldengate/installer.img "
+                           "with its kit sidecar (the location LSM "
+                           "Manager/lsmd preflight reads)")
+    ap.add_argument("--esp", default="", help="dir containing EFI/ (used verbatim)")
+    ap.add_argument("--opencore-zip", default="")
+    ap.add_argument("--config", default="", help="generic config.plist for the ESP")
+    ap.add_argument("--virtualsmc-zip", default="")
+    ap.add_argument("--hfsplus", default="")
+    ap.add_argument("--reims-set", default="", help="reims-vgpu guest/prebuilt dir; injects kext set into ESP")
+    ap.add_argument("--basesystem", default="", help="Tahoe BaseSystem.dmg")
+    ap.add_argument("--chunklist", default="")
+    ap.add_argument("--allow-missing-recovery", action="store_true",
+                    help="pack an empty GGRECOVERY partition (boot test only; no Recovery entry)")
+    ap.add_argument("--split-oversize", action="store_true",
+                    help="split kit files >= 4 GiB for FAT32 (split-manifest.json)")
+    ap.add_argument("--esp-mib", type=int, default=512)
+    ap.add_argument("--force", action="store_true")
+    args = ap.parse_args(argv)
+
+    if not args.install_to:
+        return pack_image(args, args.out)
+
+    kit = Path(args.kit).expanduser()
+    hao, _embed = kit_metadata(kit)
+    if len(hao) != 40:
+        print(f"--install-to requires kit.json to record the hao-runtime "
+              f"commit (build-installer-kit.py --hao-runtime-commit <sha>); "
+              f"LSM refuses an installer without it in the sidecar",
+              file=sys.stderr)
+        return 2
+    dest_dir = Path(args.install_to).expanduser() / "goldengate"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / "installer.img"
+    if dest.exists() and dest.stat().st_size > 0 and not args.force:
+        print(f"refusing to overwrite {dest} (use --force)", file=sys.stderr)
+        return 2
+    # Pack beside the destination so publish is an atomic rename on
+    # the same filesystem; a failed pack leaves dest untouched.
+    packed = dest_dir / f".installer.img.pack-{os.getpid()}.tmp"
+    packed.unlink(missing_ok=True)
+    try:
+        rc = pack_image(args, packed)
+        if rc != 0:
+            return rc
+        publish_installer(packed, args.install_to, kit)
+        return 0
+    finally:
+        packed.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
